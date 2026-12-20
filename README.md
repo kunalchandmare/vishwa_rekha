@@ -35,8 +35,10 @@ Vishwa Rekha's job is to make sure Defender is always fully on, fully updated an
 
 ## Install
 
-1. Download this repository (Code → Download ZIP) and extract it.
-2. Open the `src` folder and double-click **Install.cmd**, then accept the admin prompt.
+1. Download **VishwaRekha-Setup-X.Y.Z.exe** from the [latest release](https://github.com/kunalchandmare/vishwa_rekha/releases/latest) and run it.
+   Windows may say "Windows protected your PC" because the setup isn't code-signed yet: click *More info* → *Run anyway*.
+   (Without the .exe: download the ZIP, open `src` and double-click **Install.cmd**.)
+2. Accept the admin prompt.
 3. On a Dell PC the installer offers to install *Dell Command | Update* through winget if it is missing.
 4. Turn on **Tamper Protection** in Windows Security → Virus & threat protection → Manage settings.
    With it on, no malware can switch Defender off.

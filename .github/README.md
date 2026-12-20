@@ -5,7 +5,10 @@
 | Checks | PR, push to main | Parse PowerShell scripts | Every `src/*.ps1` parses in Windows PowerShell 5.1 |
 | | | Lint PowerShell | PSScriptAnalyzer finds no errors |
 | | | Check version.txt | `src/version.txt` is `x.y.z` |
-| Release | `src/version.txt` changes on main, or run by hand | Package and publish release | Skips if that version is already released; builds `VishwaRekha-X.Y.Z.zip` + `.sha256` and publishes the GitHub release that installed apps update from |
+| Release | `src/version.txt` or `installer/` changes on main, or run by hand | Read version | Stops if that version is already released |
+| | | Build update package | `VishwaRekha-X.Y.Z.zip` + `.sha256`, used by installed apps to self-update |
+| | | Build setup EXE | `VishwaRekha-Setup-X.Y.Z.exe` with Inno Setup (`installer/VishwaRekha.iss`) |
+| | | Publish GitHub release | Attaches all of the above to release `vX.Y.Z` |
 
 No secrets needed: Release uses the built-in `GITHUB_TOKEN` with `contents: write`.
 

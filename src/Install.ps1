@@ -1,6 +1,9 @@
 <#
   Vishwa Rekha installer. Run as administrator (Install.cmd does this for you).
+  -FromSetup: called by the setup .exe, which has already copied the files and
+  registers its own entry in Settings > Apps. Never asks questions.
 #>
+param([switch]$FromSetup)
 $ErrorActionPreference = 'Stop'
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -19,8 +22,11 @@ Write-Host '== Vishwa Rekha setup ==' -ForegroundColor Cyan
 
 # 1. Files
 New-Item -ItemType Directory $AppDir, $DataDir -Force | Out-Null
+$sameDir = (Resolve-Path $Src).Path.TrimEnd('\') -ieq $AppDir.TrimEnd('\')
+if (-not $sameDir) {
 foreach ($f in 'Worker.ps1', 'Tray.ps1', 'Launch-Tray.vbs', 'Uninstall.ps1', 'AppCleanup.ps1', 'Remove-Apps.ps1', 'version.txt', 'vishwa-rekha.ico', 'vishwa-rekha-warn.ico', 'vishwa-rekha-risk.ico') {
     Copy-Item (Join-Path $Src $f) $AppDir -Force
+}
 }
 if (-not (Test-Path "$DataDir\config.json")) { Copy-Item (Join-Path $Src 'config.json') $DataDir }
 Get-ChildItem $AppDir | Unblock-File
@@ -64,7 +70,8 @@ Register-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName 'Tray' -Action $trayA
     -Settings $traySettings -Principal $users -Description 'Vishwa Rekha tray icon.' -Force | Out-Null
 Write-Host 'Scheduled tasks created'
 
-# 4. Show in Settings > Apps so it can be removed like any other app
+# 4. Show in Settings > Apps so it can be removed like any other app (the setup .exe does its own)
+if (-not $FromSetup) {
 $reg = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VishwaRekha'
 New-Item $reg -Force | Out-Null
 $version = (Get-Content (Join-Path $Src 'version.txt') -Raw).Trim()
@@ -77,6 +84,7 @@ $uninstallCmd = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Unin
 }.GetEnumerator() | ForEach-Object { Set-ItemProperty $reg -Name $_.Key -Value $_.Value }
 Set-ItemProperty $reg -Name NoModify -Value 1 -Type DWord
 Set-ItemProperty $reg -Name NoRepair -Value 1 -Type DWord
+}
 
 # 5. Dell Command | Update (driver updates)
 $isDell = (Get-CimInstance Win32_ComputerSystem).Manufacturer -match 'Dell'
@@ -84,7 +92,7 @@ $dcu = @("$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles
 if ($isDell -and -not $dcu) {
     Write-Host 'Dell Command | Update is needed for Dell driver notifications.'
     if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-        $ans = Read-Host 'Install it now with winget? (Y/n)'
+        $ans = if ($FromSetup) { 'y' } else { Read-Host 'Install it now with winget? (Y/n)' }
         if ($ans -notmatch '^[nN]') {
             & winget.exe install --id Dell.CommandUpdate -e --silent --accept-package-agreements --accept-source-agreements
         }
@@ -96,7 +104,9 @@ if ($isDell -and -not $dcu) {
 # 6. First run
 Write-Host 'Running first protection check (updating threat definitions)...'
 Start-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName 'Worker'
-Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$AppDir\Launch-Tray.vbs`""
+# Start the tray in the signed-in user's own session (not as admin)
+try { Start-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName 'Tray' -ErrorAction Stop }
+catch { Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$AppDir\Launch-Tray.vbs`"" }
 Write-Host ''
 Write-Host 'Done. Look for the shield icon in the system tray (you may need to click ^ to see it).' -ForegroundColor Green
 Write-Host 'Tip: turn on Tamper Protection in Windows Security so nothing can switch protection off.'

@@ -1,41 +1,95 @@
-# Release: packages src/ and publishes a GitHub release that installed copies
-# of Vishwa Rekha download automatically. Runs when src/version.txt changes on
-# main (bump the version to ship an update), or by hand from the Actions tab.
+# Release: builds the setup .exe and the update package, and publishes a GitHub
+# release. Installed copies of Vishwa Rekha update themselves from it.
+# Runs when src/version.txt changes on main (bump the version to ship an
+# update), or by hand from the Actions tab.
 name: Release
 run-name: "Release from main (${{ github.event_name }})"
 
 on:
   push:
     branches: [main]
-    paths: ['src/version.txt', '.github/workflows/release.yml']
+    paths: ['src/version.txt', '.github/workflows/release.yml', 'installer/**']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    name: Package and publish release
+  version:
+    name: Read version and check it is not released yet
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      skip: ${{ steps.v.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
-      - name: Read version and skip if already released
+      - id: v
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="$(tr -d '\r\n' < src/version.txt)"
-          echo "VERSION=$v" >> "$GITHUB_ENV"
-          if gh release view "v$v" >/dev/null 2>&1; then echo "SKIP=1" >> "$GITHUB_ENV"; echo "v$v already released"; fi
-      - name: Build package and checksum
-        if: env.SKIP != '1'
-        run: |
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then echo "skip=1" >> "$GITHUB_OUTPUT"; echo "v$v already released"; else echo "skip=0" >> "$GITHUB_OUTPUT"; fi
+
+  package:
+    name: Build update package (zip + sha256)
+    needs: version
+    if: needs.version.outputs.skip != '1'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
           mkdir -p dist/VishwaRekha
-          cp src/* dist/VishwaRekha/
-          cp README.md dist/VishwaRekha/
+          cp src/* README.md dist/VishwaRekha/
           (cd dist && zip -r "VishwaRekha-$VERSION.zip" VishwaRekha)
           (cd dist && sha256sum "VishwaRekha-$VERSION.zip" | awk '{print toupper($1)}' > "VishwaRekha-$VERSION.zip.sha256")
-      - name: Publish GitHub release
-        if: env.SKIP != '1'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "v$VERSION" dist/*.zip dist/*.sha256 --target "$GITHUB_SHA" --title "Vishwa Rekha $VERSION" --generate-notes
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist/VishwaRekha-*
+
+  setup-exe:
+    name: Build setup EXE (Inno Setup)
+    needs: version
+    if: needs.version.outputs.skip != '1'
+    runs-on: windows-latest
+    env:
+      VR_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found' }
+          & $iscc.FullName installer\VishwaRekha.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = "dist\VishwaRekha-Setup-$env:VR_VERSION.exe"
+          (Get-FileHash $exe -Algorithm SHA256).Hash | Set-Content "$exe.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup-exe
+          path: dist/VishwaRekha-Setup-*
+
+  publish:
+    name: Publish GitHub release
+    needs: [version, package, setup-exe]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          ls -la dist
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Vishwa Rekha $VERSION" --generate-notes \
+            --notes "Download **VishwaRekha-Setup-$VERSION.exe** and run it. Already installed? It updates itself within a day."

@@ -1,0 +1,392 @@
+<#
+  PC Guardian - background worker (runs as SYSTEM from a scheduled task).
+
+  What it does on every run:
+    * Keeps Microsoft Defender fully switched on (real-time, cloud, behaviour,
+      PUA blocking, network protection) and repairs anything that got turned off.
+    * Pulls the newest threat definitions so new threats are covered.
+    * Removes any active threats and reports new detections.
+    * Keeps the firewall and SmartScreen on.
+    * Runs a quick scan daily and a low-priority full scan weekly.
+    * Checks Windows Update and Dell Command | Update for pending updates.
+    * Writes status.json / events.json to %ProgramData%\PCGuardian for the tray app.
+#>
+param([switch]$Force)
+
+$ErrorActionPreference = 'Continue'
+$DataDir    = Join-Path $env:ProgramData 'PCGuardian'
+$StatusFile = Join-Path $DataDir 'status.json'
+$EventsFile = Join-Path $DataDir 'events.json'
+$StateFile  = Join-Path $DataDir 'state.json'
+$ConfigFile = Join-Path $DataDir 'config.json'
+$LogFile    = Join-Path $DataDir 'worker.log'
+New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+
+# Only one worker at a time
+$mutex = New-Object System.Threading.Mutex($false, 'Global\PCGuardianWorker')
+if (-not $mutex.WaitOne(0)) { exit 0 }
+
+function Write-Log([string]$Message) {
+    try {
+        if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) {
+            Move-Item $LogFile "$LogFile.old" -Force
+        }
+        Add-Content -Path $LogFile -Value ("{0}  {1}" -f (Get-Date -Format s), $Message)
+    } catch { }
+}
+
+function Read-Json([string]$Path, $Default) {
+    if (Test-Path $Path) {
+        try { return (Get-Content $Path -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { }
+    }
+    return $Default
+}
+
+function Write-Json([string]$Path, $Object) {
+    $tmp = "$Path.tmp"
+    $Object | ConvertTo-Json -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
+    Move-Item -Path $tmp -Destination $Path -Force
+}
+
+function Get-Prop($Object, [string]$Name, $Default) {
+    if ($null -ne $Object -and $Object.PSObject.Properties.Name -contains $Name -and $null -ne $Object.$Name) {
+        return $Object.$Name
+    }
+    return $Default
+}
+
+# ---------------------------------------------------------------- config/state
+$cfgRaw = Read-Json $ConfigFile $null
+$Config = @{
+    RansomwareProtection     = [bool](Get-Prop $cfgRaw 'RansomwareProtection' $false)
+    AttackSurfaceReduction   = [string](Get-Prop $cfgRaw 'AttackSurfaceReduction' 'Warn')   # Off | Audit | Warn | Block
+    DefinitionMaxAgeHours    = [int](Get-Prop $cfgRaw 'DefinitionMaxAgeHours' 4)
+    QuickScanEveryHours      = [int](Get-Prop $cfgRaw 'QuickScanEveryHours' 24)
+    FullScanEveryDays        = [int](Get-Prop $cfgRaw 'FullScanEveryDays' 7)
+    DellCheckEveryHours      = [int](Get-Prop $cfgRaw 'DellCheckEveryHours' 12)
+    DellAutoInstall          = [bool](Get-Prop $cfgRaw 'DellAutoInstall' $false)
+    WindowsUpdateCheckHours  = [int](Get-Prop $cfgRaw 'WindowsUpdateCheckHours' 12)
+}
+
+$stRaw = Read-Json $StateFile $null
+$State = @{
+    LastEventId       = [int](Get-Prop $stRaw 'LastEventId' 0)
+    LastThreatCheck   = [string](Get-Prop $stRaw 'LastThreatCheck' ((Get-Date).AddDays(-1).ToString('o')))
+    LastQuickScan     = [string](Get-Prop $stRaw 'LastQuickScan' '2000-01-01T00:00:00')
+    LastFullScan      = [string](Get-Prop $stRaw 'LastFullScan' '2000-01-01T00:00:00')
+    LastDellCheck     = [string](Get-Prop $stRaw 'LastDellCheck' '2000-01-01T00:00:00')
+    LastWUCheck       = [string](Get-Prop $stRaw 'LastWUCheck' '2000-01-01T00:00:00')
+    DellUpdates       = @(Get-Prop $stRaw 'DellUpdates' @())
+    DellStatus        = [string](Get-Prop $stRaw 'DellStatus' 'Not checked yet')
+    DellOk            = [bool](Get-Prop $stRaw 'DellOk' $true)
+    WUPending         = [int](Get-Prop $stRaw 'WUPending' 0)
+    WUStatus          = [string](Get-Prop $stRaw 'WUStatus' 'Not checked yet')
+    LastDellSignature = [string](Get-Prop $stRaw 'LastDellSignature' '')
+}
+
+$events = @(Read-Json $EventsFile @())
+$newEvents = New-Object System.Collections.ArrayList
+function Add-Event([string]$Level, [string]$Title, [string]$Text) {
+    $State.LastEventId++
+    [void]$newEvents.Add([pscustomobject]@{
+        Id = $State.LastEventId; Time = (Get-Date).ToString('s'); Level = $Level; Title = $Title; Text = $Text
+    })
+    Write-Log "EVENT [$Level] $Title - $Text"
+}
+
+$Checks = New-Object System.Collections.ArrayList
+function Add-Check([string]$Name, [string]$Result, [string]$Detail) {
+    # Result: OK | Warn | Bad
+    [void]$Checks.Add([pscustomobject]@{ Name = $Name; Result = $Result; Detail = $Detail })
+}
+
+function Hours-Since([string]$Iso) {
+    try { return ((Get-Date) - [datetime]$Iso).TotalHours } catch { return 99999 }
+}
+
+Write-Log "Worker started (Force=$Force)"
+
+# ---------------------------------------------------------------- 1. Defender
+$defenderUsable = $false
+try {
+    $svc = Get-Service -Name WinDefend -ErrorAction Stop
+    if ($svc.Status -ne 'Running') {
+        try { Start-Service WinDefend -ErrorAction Stop; Add-Event 'Warn' 'Antivirus restarted' 'Microsoft Defender service was stopped and has been started again.' } catch { }
+    }
+    $mp = Get-MpComputerStatus -ErrorAction Stop
+    $defenderUsable = $true
+} catch {
+    Add-Check 'Antivirus engine' 'Bad' "Microsoft Defender is not available: $($_.Exception.Message)"
+}
+
+if ($defenderUsable) {
+    if ($mp.AMRunningMode -and $mp.AMRunningMode -ne 'Normal') {
+        # Another antivirus is installed and Defender is in passive mode
+        Add-Check 'Antivirus engine' 'Warn' "Defender is in '$($mp.AMRunningMode)' mode (another antivirus may be active)."
+    }
+
+    # Self-healing: force every protection layer on. Tamper Protection may block
+    # some of these calls, which is fine because then they cannot be turned off either.
+    $prefs = @{
+        DisableRealtimeMonitoring     = $false
+        DisableBehaviorMonitoring     = $false
+        DisableIOAVProtection         = $false
+        DisableScriptScanning         = $false
+        DisableBlockAtFirstSeen       = $false
+        DisableArchiveScanning        = $false
+        DisableEmailScanning          = $false
+        DisableRemovableDriveScanning = $false
+        MAPSReporting                 = 2          # Advanced cloud protection
+        SubmitSamplesConsent          = 1          # Send safe samples automatically
+        CloudBlockLevel               = 2          # High
+        CloudExtendedTimeout          = 30
+        PUAProtection                 = 1          # Block potentially unwanted apps
+        EnableNetworkProtection       = 1          # Block malicious sites/IPs in every browser/app
+        SignatureUpdateInterval       = [Math]::Max(1, $Config.DefinitionMaxAgeHours)
+        CheckForSignaturesBeforeRunningScan = $true
+        EnableLowCpuPriority          = $true      # keep scans lightweight
+        ScanAvgCPULoadFactor          = 30
+    }
+    if ($Config.RansomwareProtection) { $prefs.EnableControlledFolderAccess = 1 }
+    foreach ($k in $prefs.Keys) {
+        try { $p = @{ $k = $prefs[$k]; ErrorAction = 'Stop' }; Set-MpPreference @p } catch { Write-Log "Set-MpPreference $k failed: $($_.Exception.Message)" }
+    }
+
+    # Attack Surface Reduction rules that are safe for home PCs
+    if ($Config.AttackSurfaceReduction -ne 'Off') {
+        $asrAction = @{ Audit = 2; Warn = 6; Block = 1 }[$Config.AttackSurfaceReduction]
+        if ($null -eq $asrAction) { $asrAction = 6 }
+        # Microsoft's "standard protection" rules: very low false-positive rate, always Block
+        $standard = @(
+            '9E6C4E1F-7D60-472F-BA1A-A39EF669E4B2', # credential stealing from LSASS
+            '56A863A9-875E-4185-98A7-B882C64B5CE5', # abused vulnerable signed drivers
+            'E6DB77E5-3DF2-4CF1-B95A-636979351E5B'  # persistence through WMI event subscription
+        )
+        # Rules that can occasionally hit legitimate apps: use the configured mode
+        $tunable = @(
+            'BE9BA2D9-53EA-4CDC-84E5-9B1EEEE46550', # executable content from email/webmail
+            'D4F940AB-401B-4EFC-AADC-AD5F3C50688A', # Office creating child processes
+            '3B576869-A4EC-4529-8536-B80A7769E899', # Office creating executable content
+            '75668C1F-73B5-4CF0-BB93-3ECF5CB7CC84', # Office injecting into other processes
+            '5BEB7EFE-FD9A-4556-801D-275E5FFC04CC', # obfuscated scripts
+            '92E97FA1-2EDF-4476-BDD6-9DD0B4DDDC7B', # Win32 API calls from Office macros
+            'B2B3F03D-6A65-4F7B-A9C7-1C7EF74A9BA4'  # untrusted USB processes
+        )
+        try {
+            Add-MpPreference -AttackSurfaceReductionRules_Ids $standard -AttackSurfaceReductionRules_Actions ($standard | ForEach-Object { 1 }) -ErrorAction Stop
+            Add-MpPreference -AttackSurfaceReductionRules_Ids $tunable -AttackSurfaceReductionRules_Actions ($tunable | ForEach-Object { $asrAction }) -ErrorAction Stop
+        } catch { Write-Log "ASR rules failed: $($_.Exception.Message)" }
+    }
+
+    # Fresh definitions = protection against new threats
+    $sigAge = ((Get-Date) - $mp.AntivirusSignatureLastUpdated).TotalHours
+    if ($Force -or $sigAge -ge $Config.DefinitionMaxAgeHours) {
+        try {
+            Update-MpSignature -ErrorAction Stop
+            Write-Log 'Threat definitions updated'
+        } catch {
+            try { & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate -MMPC | Out-Null } catch { }
+        }
+    }
+
+    $mp = Get-MpComputerStatus
+    $sigAge = ((Get-Date) - $mp.AntivirusSignatureLastUpdated).TotalHours
+
+    if ($mp.RealTimeProtectionEnabled -and $mp.AntivirusEnabled) {
+        Add-Check 'Real-time virus & malware protection' 'OK' 'On'
+    } else {
+        Add-Check 'Real-time virus & malware protection' 'Bad' 'Off and could not be turned back on'
+        Add-Event 'Bad' 'Real-time protection is OFF' 'PC Guardian could not switch it back on. Open Windows Security to check.'
+    }
+    if ($mp.BehaviorMonitorEnabled) { Add-Check 'Behaviour monitoring' 'OK' 'On' } else { Add-Check 'Behaviour monitoring' 'Warn' 'Off' }
+
+    $pref = Get-MpPreference
+    if ($pref.EnableNetworkProtection -eq 1) { Add-Check 'Internet protection (malicious sites)' 'OK' 'Network protection on' }
+    else { Add-Check 'Internet protection (malicious sites)' 'Warn' 'Network protection off' }
+    if ($pref.PUAProtection -eq 1) { Add-Check 'Unwanted / adware apps' 'OK' 'Blocked' } else { Add-Check 'Unwanted / adware apps' 'Warn' 'Not blocked' }
+    if ($pref.MAPSReporting -gt 0) { Add-Check 'Cloud protection (new threats)' 'OK' 'On' } else { Add-Check 'Cloud protection (new threats)' 'Warn' 'Off' }
+    if ($mp.IsTamperProtected) { Add-Check 'Tamper protection' 'OK' 'On' }
+    else { Add-Check 'Tamper protection' 'Warn' 'Off. Turn it on in Windows Security > Virus & threat protection settings' }
+
+    $defVer = "$($mp.AntivirusSignatureVersion), updated $([int]$sigAge) h ago"
+    if ($sigAge -le 24) { Add-Check 'Threat definitions' 'OK' $defVer }
+    elseif ($sigAge -le 72) { Add-Check 'Threat definitions' 'Warn' $defVer }
+    else {
+        Add-Check 'Threat definitions' 'Bad' $defVer
+        Add-Event 'Bad' 'Threat definitions are out of date' 'Updates are failing. Check your internet connection.'
+    }
+
+    # Threats: clean anything active, report anything new
+    try {
+        $since = [datetime]$State.LastThreatCheck
+        $threats = @(Get-MpThreat -ErrorAction SilentlyContinue)
+        $byId = @{}; foreach ($t in $threats) { $byId[[string]$t.ThreatID] = $t }
+        $detections = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt $since })
+        foreach ($d in $detections) {
+            $name = $byId[[string]$d.ThreatID].ThreatName
+            if (-not $name) { $name = "Threat ID $($d.ThreatID)" }
+            $file = ($d.Resources | Select-Object -First 1) -replace '^file:_', ''
+            Add-Event 'Bad' "Threat blocked: $name" "Found in $file. It has been handled by Microsoft Defender."
+        }
+        $active = @($threats | Where-Object { $_.IsActive })
+        if ($active.Count -gt 0) {
+            Remove-MpThreat -ErrorAction SilentlyContinue
+            Add-Event 'Bad' "Removed $($active.Count) active threat(s)" (($active | ForEach-Object { $_.ThreatName }) -join ', ')
+        }
+        $State.LastThreatCheck = (Get-Date).ToString('o')
+        $recent = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-7) }).Count
+        if ($recent -eq 0) { Add-Check 'Threats (last 7 days)' 'OK' 'None found' }
+        else { Add-Check 'Threats (last 7 days)' 'Warn' "$recent blocked or removed" }
+    } catch { Write-Log "Threat check failed: $($_.Exception.Message)" }
+}
+
+# ---------------------------------------------------------------- 2. Firewall
+try {
+    $off = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { -not $_.Enabled })
+    if ($off.Count -gt 0) {
+        $names = ($off | ForEach-Object { $_.Name }) -join ', '
+        Set-NetFirewallProfile -Profile Domain, Public, Private -Enabled True -DefaultInboundAction Block -ErrorAction Stop
+        Add-Event 'Warn' 'Firewall turned back on' "The firewall was off for: $names."
+    }
+    Add-Check 'Firewall' 'OK' 'On for all networks'
+} catch { Add-Check 'Firewall' 'Bad' "Could not check: $($_.Exception.Message)" }
+
+# ---------------------------------------------------------------- 3. SmartScreen
+try {
+    $ssKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer'
+    $ss = (Get-ItemProperty -Path $ssKey -Name SmartScreenEnabled -ErrorAction SilentlyContinue).SmartScreenEnabled
+    if ($ss -eq 'Off') {
+        Set-ItemProperty -Path $ssKey -Name SmartScreenEnabled -Value 'Warn'
+        Add-Event 'Warn' 'SmartScreen turned back on' 'Warnings for unknown downloaded apps are on again.'
+    }
+    Add-Check 'SmartScreen (unsafe downloads)' 'OK' 'On'
+} catch { Add-Check 'SmartScreen (unsafe downloads)' 'Warn' 'Could not check' }
+
+# ---------------------------------------------------------------- 4. UAC
+$lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableLUA -ErrorAction SilentlyContinue).EnableLUA
+if ($lua -eq 1) { Add-Check 'User Account Control' 'OK' 'On' } else { Add-Check 'User Account Control' 'Bad' 'Off. Apps can change your PC without asking' }
+
+# ---------------------------------------------------------------- 5. Windows Update
+if ($Force -or (Hours-Since $State.LastWUCheck) -ge $Config.WindowsUpdateCheckHours) {
+    try {
+        $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+        $res = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0")
+        $count = $res.Updates.Count
+        $security = @($res.Updates | Where-Object { $_.MsrcSeverity }).Count
+        if ($count -gt $State.WUPending -and $security -gt 0) {
+            Add-Event 'Warn' "$security security update(s) for Windows" 'Open Settings > Windows Update to install them.'
+        }
+        $State.WUPending = $count
+        $State.WUStatus = if ($count -eq 0) { 'Up to date' } else { "$count update(s) waiting ($security security)" }
+        $State.LastWUCheck = (Get-Date).ToString('s')
+    } catch { Write-Log "Windows Update check failed: $($_.Exception.Message)" }
+}
+if ($State.WUPending -eq 0) { Add-Check 'Windows Update' 'OK' $State.WUStatus } else { Add-Check 'Windows Update' 'Warn' $State.WUStatus }
+
+# ---------------------------------------------------------------- 6. Dell drivers
+$dcu = @("$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe") |
+       Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $dcu) {
+    $State.DellStatus = 'Dell Command | Update not installed'
+    $State.DellOk = $false
+    $State.DellUpdates = @()
+} elseif ($Force -or (Hours-Since $State.LastDellCheck) -ge $Config.DellCheckEveryHours) {
+    $reportDir = Join-Path $DataDir 'dell'
+    Remove-Item $reportDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory $reportDir -Force | Out-Null
+    & $dcu /scan -silent "-report=$reportDir" "-outputLog=$DataDir\dell-scan.log" | Out-Null
+    $code = $LASTEXITCODE
+    Write-Log "dcu-cli /scan exit code $code"
+    $updates = @()
+    $xml = Get-ChildItem $reportDir -Filter *.xml -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($xml) {
+        try {
+            [xml]$doc = Get-Content $xml.FullName -Raw
+            $updates = @($doc.SelectNodes('//update') | ForEach-Object {
+                [pscustomobject]@{ Name = $_.name; Version = $_.version; Urgency = $_.urgency; Category = $_.category }
+            })
+        } catch { Write-Log "Dell report parse failed: $($_.Exception.Message)" }
+    }
+    if ($code -eq 0 -or $code -eq 500 -or $updates.Count -gt 0) {
+        $State.LastDellCheck = (Get-Date).ToString('s')
+        $State.DellUpdates = $updates
+        $State.DellOk = ($updates.Count -eq 0)
+        if ($updates.Count -eq 0) {
+            $State.DellStatus = 'All Dell drivers up to date'
+            $State.LastDellSignature = ''
+        } else {
+            $urgent = @($updates | Where-Object { $_.Urgency -match 'Urgent|Critical' }).Count
+            $State.DellStatus = "$($updates.Count) Dell update(s) available" + $(if ($urgent) { " ($urgent urgent)" } else { '' })
+            $sig = (($updates | ForEach-Object { "$($_.Name)|$($_.Version)" }) | Sort-Object) -join ';'
+            if ($sig -ne $State.LastDellSignature) {
+                $list = (($updates | Select-Object -First 5 | ForEach-Object { "- $($_.Name) $($_.Version)" }) -join "`n")
+                Add-Event 'Info' $State.DellStatus $list
+                $State.LastDellSignature = $sig
+            }
+            if ($Config.DellAutoInstall) {
+                & $dcu /applyUpdates -silent -reboot=disable "-outputLog=$DataDir\dell-apply.log" | Out-Null
+                Add-Event 'Info' 'Dell updates installed' 'Restart your PC when convenient to finish.'
+                $State.LastDellCheck = '2000-01-01T00:00:00'   # rescan next run
+            }
+        }
+    } else {
+        $State.DellStatus = "Dell scan failed (code $code)"
+        $State.DellOk = $false
+    }
+}
+$dellResult = if ($State.DellOk) { 'OK' } else { 'Warn' }
+Add-Check 'Dell drivers' $dellResult $State.DellStatus
+
+# ---------------------------------------------------------------- write status first
+function Save-All {
+    $overall = 'Protected'
+    if ($Checks | Where-Object { $_.Result -eq 'Warn' }) { $overall = 'Attention' }
+    if ($Checks | Where-Object { $_.Result -eq 'Bad' })  { $overall = 'At risk' }
+    Write-Json $StatusFile ([pscustomobject]@{
+        Overall      = $overall
+        LastRun      = (Get-Date).ToString('s')
+        Checks       = @($Checks)
+        DellUpdates  = @($State.DellUpdates)
+        LastQuickScan = $State.LastQuickScan
+        LastFullScan  = $State.LastFullScan
+    })
+    $all = @($events) + @($newEvents)
+    if ($all.Count -gt 100) { $all = $all[($all.Count - 100)..($all.Count - 1)] }
+    Write-Json $EventsFile @($all)
+    Write-Json $StateFile ([pscustomobject]$State)
+}
+Save-All
+
+# ---------------------------------------------------------------- 7. Scans (slow, run last)
+if ($defenderUsable) {
+    try {
+        if ((Hours-Since $State.LastFullScan) -ge ($Config.FullScanEveryDays * 24)) {
+            Write-Log 'Full scan started'
+            Start-MpScan -ScanType FullScan -ErrorAction Stop
+            $State.LastFullScan = (Get-Date).ToString('s'); $State.LastQuickScan = $State.LastFullScan
+            Write-Log 'Full scan finished'
+        } elseif ((Hours-Since $State.LastQuickScan) -ge $Config.QuickScanEveryHours) {
+            Write-Log 'Quick scan started'
+            Start-MpScan -ScanType QuickScan -ErrorAction Stop
+            $State.LastQuickScan = (Get-Date).ToString('s')
+            Write-Log 'Quick scan finished'
+        }
+    } catch { Write-Log "Scan failed: $($_.Exception.Message)" }
+
+    # Report anything the scan found
+    try {
+        $since = [datetime]$State.LastThreatCheck
+        foreach ($d in @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt $since })) {
+            $file = ($d.Resources | Select-Object -First 1) -replace '^file:_', ''
+            Add-Event 'Bad' 'Threat found by scan' "Found in $file. It has been handled by Microsoft Defender."
+        }
+        $State.LastThreatCheck = (Get-Date).ToString('o')
+        if (@(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive }).Count -gt 0) { Remove-MpThreat -ErrorAction SilentlyContinue }
+    } catch { }
+    $events = @($events) + @($newEvents); $newEvents.Clear()
+    if ($events.Count -gt 100) { $events = $events[($events.Count - 100)..($events.Count - 1)] }
+    Save-All
+}
+
+Write-Log 'Worker finished'
+$mutex.ReleaseMutex()

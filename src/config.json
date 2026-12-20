@@ -1,0 +1,10 @@
+{
+  "RansomwareProtection": false,
+  "AttackSurfaceReduction": "Warn",
+  "DefinitionMaxAgeHours": 4,
+  "QuickScanEveryHours": 24,
+  "FullScanEveryDays": 7,
+  "DellCheckEveryHours": 12,
+  "DellAutoInstall": false,
+  "WindowsUpdateCheckHours": 12
+}

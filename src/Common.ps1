@@ -25,6 +25,8 @@ function Read-JsonList([string]$Path) {
 
 function Write-Json([string]$Path, $Object) {
     $tmp = "$Path.tmp"
-    ConvertTo-Json -InputObject $Object -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
+    if ($Object -is [System.Array] -and $Object.Count -eq 0) { $json = '[]' }      # 5.1 writes nothing for an empty list
+    else { $json = ConvertTo-Json -InputObject $Object -Depth 6 }
+    Set-Content -Path $tmp -Value $json -Encoding UTF8
     Move-Item -Path $tmp -Destination $Path -Force
 }

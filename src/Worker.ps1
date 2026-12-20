@@ -26,7 +26,10 @@ New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
 # Only one worker at a time
 $mutex = New-Object System.Threading.Mutex($false, 'Global\VishwaRekhaWorker')
-if (-not $mutex.WaitOne(0)) { exit 0 }
+# A scheduled run skips if one is already running; a run the user asked for waits its turn.
+$waitMs = if ($Force -or $InstallUpdate) { 600000 } else { 0 }
+try { $got = $mutex.WaitOne($waitMs) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) { exit 0 }
 
 function Write-Log([string]$Message) {
     try {
@@ -486,35 +489,24 @@ function Save-All {
 }
 Save-All
 
-# ---------------------------------------------------------------- 8. Scans (slow, run last)
+# ---------------------------------------------------------------- 8. Scans
+# Scans run inside Defender's own service. We only start them (low CPU priority
+# is set above) and do not wait, so the next check is never blocked by a scan.
+# Anything a scan finds is reported by the next run's threat check.
 if ($defenderUsable) {
-    try {
-        if ((Hours-Since $State.LastFullScan) -ge ($Config.FullScanEveryDays * 24)) {
-            Write-Log 'Full scan started'
-            Start-MpScan -ScanType FullScan -ErrorAction Stop
-            $State.LastFullScan = (Get-Date).ToString('s'); $State.LastQuickScan = $State.LastFullScan
-            Write-Log 'Full scan finished'
-        } elseif ((Hours-Since $State.LastQuickScan) -ge $Config.QuickScanEveryHours) {
-            Write-Log 'Quick scan started'
-            Start-MpScan -ScanType QuickScan -ErrorAction Stop
-            $State.LastQuickScan = (Get-Date).ToString('s')
-            Write-Log 'Quick scan finished'
-        }
-    } catch { Write-Log "Scan failed: $($_.Exception.Message)" }
-
-    # Report anything the scan found
-    try {
-        $since = [datetime]$State.LastThreatCheck
-        foreach ($d in @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt $since })) {
-            $file = ($d.Resources | Select-Object -First 1) -replace '^file:_', ''
-            Add-Event 'Bad' 'Threat found by scan' "Found in $file. It has been handled by Microsoft Defender."
-        }
-        $State.LastThreatCheck = (Get-Date).ToString('o')
-        if (@(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive }).Count -gt 0) { Remove-MpThreat -ErrorAction SilentlyContinue }
-    } catch { }
-    $events = @($events) + @($newEvents); $newEvents.Clear()
-    if ($events.Count -gt 100) { $events = $events[($events.Count - 100)..($events.Count - 1)] }
-    Save-All
+    $mpcmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+    $scanType = $null
+    if ((Hours-Since $State.LastFullScan) -ge ($Config.FullScanEveryDays * 24)) { $scanType = 2 }
+    elseif ((Hours-Since $State.LastQuickScan) -ge $Config.QuickScanEveryHours) { $scanType = 1 }
+    if ($scanType -and (Test-Path $mpcmd)) {
+        try {
+            Start-Process -FilePath $mpcmd -ArgumentList "-Scan -ScanType $scanType" -WindowStyle Hidden -ErrorAction Stop | Out-Null
+            $now = (Get-Date).ToString('s')
+            if ($scanType -eq 2) { $State.LastFullScan = $now; $State.LastQuickScan = $now; Write-Log 'Full scan started (in Defender)' }
+            else { $State.LastQuickScan = $now; Write-Log 'Quick scan started (in Defender)' }
+            Save-All
+        } catch { Write-Log "Scan start failed: $($_.Exception.Message)" }
+    }
 }
 
 Write-Log 'Worker finished'

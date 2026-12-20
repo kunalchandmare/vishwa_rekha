@@ -1,11 +1,14 @@
 # Release: packages src/ and publishes a GitHub release that installed copies
-# of Vishwa Rekha download automatically. Runs when a tag like v1.2.0 is pushed.
+# of Vishwa Rekha download automatically. Runs when src/version.txt changes on
+# main (bump the version to ship an update), or by hand from the Actions tab.
 name: Release
-run-name: "Release ${{ github.ref_name }}"
+run-name: "Release from main (${{ github.event_name }})"
 
 on:
   push:
-    tags: ['v*.*.*']
+    branches: [main]
+    paths: ['src/version.txt', '.github/workflows/release.yml']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,12 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check tag matches src/version.txt
+      - name: Read version and skip if already released
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v="$(tr -d '\r\n' < src/version.txt)"
-          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "::error::Tag ${GITHUB_REF_NAME} but version.txt says $v"; exit 1; }
           echo "VERSION=$v" >> "$GITHUB_ENV"
+          if gh release view "v$v" >/dev/null 2>&1; then echo "SKIP=1" >> "$GITHUB_ENV"; echo "v$v already released"; fi
       - name: Build package and checksum
+        if: env.SKIP != '1'
         run: |
           mkdir -p dist/VishwaRekha
           cp src/* dist/VishwaRekha/
@@ -29,6 +35,7 @@ jobs:
           (cd dist && zip -r "VishwaRekha-$VERSION.zip" VishwaRekha)
           (cd dist && sha256sum "VishwaRekha-$VERSION.zip" | awk '{print toupper($1)}' > "VishwaRekha-$VERSION.zip.sha256")
       - name: Publish GitHub release
+        if: env.SKIP != '1'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 --title "Vishwa Rekha $VERSION" --generate-notes
+        run: gh release create "v$VERSION" dist/*.zip dist/*.sha256 --target "$GITHUB_SHA" --title "Vishwa Rekha $VERSION" --generate-notes

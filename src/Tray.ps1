@@ -200,12 +200,16 @@ function Show-Overview {
         $f.Controls.Add($b)
     }
     & $mk 'Check now' 12 { Start-Check; $f.Close() }
-    & $mk 'Windows Security' 133 { Start-Process 'windowsdefender:' }
+    & $mk 'Clean up apps' 133 { Open-Cleanup; $f.Close() }
     & $mk 'Dell updates' 254 { Open-Dell }
     & $mk 'Close' 377 { $f.Close() }
 
     [void]$f.ShowDialog()
     $f.Dispose()
+}
+
+function Open-Cleanup {
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\AppCleanup.ps1`"")
 }
 
 function Open-Dell {
@@ -221,6 +225,7 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Check && update now', $null, { Start-Check })
 [void]$menu.Items.Add('Open Windows Security', $null, { Start-Process 'windowsdefender:' })
 [void]$menu.Items.Add('Open Dell updates', $null, { Open-Dell })
+[void]$menu.Items.Add('Clean up apps...', $null, { Open-Cleanup })
 [void]$menu.Items.Add('Open log folder', $null, { Start-Process explorer.exe $DataDir })
 [void]$menu.Items.Add('-')
 [void]$menu.Items.Add("Version $script:Version", $null, { Start-Process 'https://github.com/kunalchandmare/vishwa_rekha/releases' })

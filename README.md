@@ -57,6 +57,21 @@ Tray icon: plain shield = protected, yellow dot = something needs attention, red
 | User Account Control | Opens the UAC settings |
 | Dell drivers | Installs Dell Command \| Update if missing, otherwise installs the available Dell updates (no forced restart) |
 
+## Clean up apps
+
+Right-click the tray icon → **Clean up apps...** (or the button in the overview). It only runs while open.
+
+* **Recommended to remove (green)**: only apps whose removal has no effect on Windows, drivers or speed:
+  trial/extra antivirus that clashes with Defender, driver-updater and "PC optimiser" junk, adware and
+  browser hijackers, promo games and apps, Dell extras you don't need, and built-in extras like Bing News.
+* **Your apps**: everything else. Tick one only if you no longer use it.
+* **Keep (grey, locked)**: Windows runtimes, Edge/WebView2, drivers, Intel/Realtek/NVIDIA/AMD software,
+  Dell Command | Update and other Dell hardware tools, Defender. These can't be ticked.
+
+Click **Select recommended** or tick apps yourself, then **Uninstall selected**. One admin prompt covers the
+whole batch, a restore point is made first, and silent uninstall is used wherever the app supports it.
+Log: `C:\ProgramData\VishwaRekha\cleanup.log`.
+
 ## Updates to the app itself
 
 Vishwa Rekha updates itself. Once a day the background task checks this repository's latest
@@ -90,6 +105,8 @@ Edit `C:\ProgramData\VishwaRekha\config.json` as administrator:
 |---|---|---|
 | `Worker.ps1` | SYSTEM, scheduled | All checks, repairs, updates and scans; writes `status.json` and `events.json` |
 | `Tray.ps1` | Signed-in user | Tray icon, notifications, overview window |
+| `AppCleanup.ps1` | Signed-in user, on demand | Clean up apps window |
+| `Remove-Apps.ps1` | Admin, on demand | Uninstalls the selected desktop apps |
 | `Launch-Tray.vbs` | Signed-in user | Starts the tray without a console window |
 | `Install.ps1` / `Install.cmd` | Admin | Copies to `C:\Program Files\VishwaRekha`, creates the scheduled tasks |
 | `Uninstall.ps1` / `Uninstall.cmd` | Admin | Removes everything |

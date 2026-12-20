@@ -16,7 +16,7 @@ Write-Host '== Vishwa Rekha setup ==' -ForegroundColor Cyan
 
 # 1. Files
 New-Item -ItemType Directory $AppDir, $DataDir -Force | Out-Null
-foreach ($f in 'Worker.ps1', 'Tray.ps1', 'Launch-Tray.vbs', 'Uninstall.ps1', 'version.txt', 'vishwa-rekha.ico', 'vishwa-rekha-warn.ico', 'vishwa-rekha-risk.ico') {
+foreach ($f in 'Worker.ps1', 'Tray.ps1', 'Launch-Tray.vbs', 'Uninstall.ps1', 'AppCleanup.ps1', 'Remove-Apps.ps1', 'version.txt', 'vishwa-rekha.ico', 'vishwa-rekha-warn.ico', 'vishwa-rekha-risk.ico') {
     Copy-Item (Join-Path $Src $f) $AppDir -Force
 }
 if (-not (Test-Path "$DataDir\config.json")) { Copy-Item (Join-Path $Src 'config.json') $DataDir }

@@ -16,6 +16,7 @@ $StatusFile = Join-Path $DataDir 'status.json'
 $EventsFile = Join-Path $DataDir 'events.json'
 $SeenFile   = Join-Path $env:LOCALAPPDATA 'VishwaRekha\seen.txt'
 $AppDir     = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ReqDir     = Join-Path $DataDir 'requests'
 New-Item -ItemType Directory (Split-Path $SeenFile) -Force | Out-Null
 
 function Read-Json([string]$Path) {
@@ -73,6 +74,7 @@ function Invoke-Fix($Check) {
         'Windows Update'         { Start-Process 'ms-settings:windowsupdate-action' }
         'Antivirus engine'       { Start-Process 'windowsdefender:' }
         'Dell drivers'           { Invoke-DellFix $Check }
+        'Vishwa Rekha version'   { if ($Check.Result -eq 'OK') { Check-Updates } else { Prompt-Update } }
         default                  { Start-Check }   # protection settings, definitions, firewall, SmartScreen: repair + update now
     }
 }
@@ -126,8 +128,57 @@ function Get-FixLabel($Check) {
     switch -Wildcard ($Check.Name) {
         'Dell drivers' { if ($Check.Result -eq 'OK') { 'Open' } elseif ($Check.Detail -match 'not installed') { 'Install' } else { 'Install updates' } }
         'Threats*'     { 'History' }
+        'Vishwa Rekha version' { if ($Check.Detail -match 'available') { 'Install update' } else { 'Check' } }
         default        { if ($Check.Result -eq 'OK') { 'Open' } else { 'Fix now' } }
     }
+}
+
+# ------------------------------------------------------------ app updates
+$script:AwaitUpdate = $null      # LastRun value we are waiting to change after "Check for updates"
+$script:BalloonKind = ''
+
+function Request-Worker([string]$What) {
+    # Ask the SYSTEM worker to do something that needs admin rights.
+    try {
+        New-Item -ItemType File -Path (Join-Path $ReqDir $What) -Force -ErrorAction Stop | Out-Null
+        Start-Check -Quiet
+    } catch {
+        $extra = if ($What -eq 'install-update') { '-InstallUpdate' } else { '' }
+        try {
+            Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\Worker.ps1`"", '-Force', $extra)
+        } catch { }
+    }
+}
+
+function Check-Updates {
+    $st = Read-Json $StatusFile
+    $script:AwaitUpdate = if ($st) { [string]$st.LastRun } else { '' }
+    $tray.ShowBalloonTip(3000, 'Vishwa Rekha', 'Checking for updates...', 'Info')
+    $timer.Interval = 5000
+    Request-Worker 'check-update'
+}
+
+function Prompt-Update {
+    $st = Read-Json $StatusFile
+    if (-not $st -or -not $st.UpdateAvailable) { Check-Updates; return }
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        "Vishwa Rekha $($st.UpdateAvailable) is available.`nYou have $script:Version.`n`nInstall it now? It takes a few seconds and needs no restart.",
+        'Vishwa Rekha update', 'YesNo', 'Question')
+    if ($r -ne 'Yes') { return }
+    $tray.ShowBalloonTip(4000, 'Vishwa Rekha', "Installing $($st.UpdateAvailable)...", 'Info')
+    Request-Worker 'install-update'
+}
+
+function Test-UpdateCheckDone($status) {
+    if ($null -eq $script:AwaitUpdate -or -not $status -or $status.Step) { return }
+    if ([string]$status.LastRun -eq $script:AwaitUpdate) { return }
+    $script:AwaitUpdate = $null
+    if (-not $script:Ov) { $timer.Interval = 30000 }
+    if ($status.UpdateAvailable) { Prompt-Update; return }
+    $row = $status.Checks | Where-Object { $_.Name -eq 'Vishwa Rekha version' } | Select-Object -First 1
+    $msg = if ($row -and $row.Detail -match 'could not') { 'Could not reach GitHub to check for updates. Try again later.' } else { "You have the latest version ($script:Version)." }
+    $tray.ShowBalloonTip(5000, 'Vishwa Rekha', $msg, 'Info')
 }
 
 # ------------------------------------------------------------ overview window
@@ -251,13 +302,14 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Open Windows Security', $null, { Start-Process 'windowsdefender:' })
 [void]$menu.Items.Add('Open Dell updates', $null, { Open-Dell })
 [void]$menu.Items.Add('Clean up apps...', $null, { Open-Cleanup })
+[void]$menu.Items.Add('Check for updates', $null, { Check-Updates })
 [void]$menu.Items.Add('Open log folder', $null, { Start-Process explorer.exe $DataDir })
 [void]$menu.Items.Add('-')
 [void]$menu.Items.Add("Version $script:Version", $null, { Start-Process 'https://github.com/kunalchandmare/vishwa_rekha/releases' })
 [void]$menu.Items.Add('Hide icon until next sign-in', $null, { $tray.Visible = $false; [System.Windows.Forms.Application]::Exit() })
 $tray.ContextMenuStrip = $menu
 $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq 'Left') { Show-Overview } })
-$tray.Add_BalloonTipClicked({ Show-Overview })
+$tray.Add_BalloonTipClicked({ if ($script:BalloonKind -eq 'Update') { $script:BalloonKind = ''; Prompt-Update } else { Show-Overview } })
 
 # ------------------------------------------------------------ polling
 function Update-Tray {
@@ -276,6 +328,7 @@ function Update-Tray {
         $t = "Vishwa Rekha: $($status.Overall)"
         $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
     }
+    Test-UpdateCheckDone $status
     $events = @(Read-Json $EventsFile | Where-Object { $_ -and $_.Id -gt $script:LastSeen } | Sort-Object Id)
     if ($events.Count -gt 0) {
         $script:LastSeen = ($events | Select-Object -Last 1).Id
@@ -287,6 +340,7 @@ function Update-Tray {
         $text  = $show.Text
         if ($events.Count -gt 1) { $text = "$text`n(+$($events.Count - 1) more in Overview)" }
         $level = switch ($show.Level) { 'Bad' { 'Error' } 'Warn' { 'Warning' } default { 'Info' } }
+        $script:BalloonKind = [string]$show.Level
         if (-not $text) { $text = ' ' }
         $tray.ShowBalloonTip(10000, $title, $text, $level)
     }

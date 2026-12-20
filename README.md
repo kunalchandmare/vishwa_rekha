@@ -76,10 +76,12 @@ Log: `C:\ProgramData\VishwaRekha\cleanup.log`.
 
 ## Updates to the app itself
 
-Vishwa Rekha updates itself. Once a day the background task checks this repository's latest
-GitHub release, downloads it, verifies its SHA-256 checksum and installs it; the tray restarts on the new
-version and tells you. To ship a new version, see [.github/README.md](.github/README.md).
-Set `"AutoUpdate": false` in the config to turn this off.
+Once a day Vishwa Rekha checks this repository's latest GitHub release. When a newer version exists,
+the tray shows **"Vishwa Rekha X is available"**: click it (or the *Vishwa Rekha version* row in the
+overview) and confirm, and it downloads, verifies the SHA-256 checksum and installs. The tray restarts
+on the new version. Right-click → **Check for updates** checks right away.
+Set `"AutoUpdate"` to `"Auto"` to install without asking, or `"Off"` to stop checking.
+To ship a new version, see [.github/README.md](.github/README.md).
 
 Uninstall from **Settings > Apps > Vishwa Rekha**, or with **Uninstall.cmd**. Defender settings that were switched on are left on.
 Installing also removes the first version (PC Guardian) automatically.
@@ -98,7 +100,7 @@ Edit `C:\ProgramData\VishwaRekha\config.json` as administrator:
 | `DellCheckEveryHours` | `12` | |
 | `DellAutoInstall` | `false` | `true` installs Dell updates automatically (never reboots on its own) |
 | `WindowsUpdateCheckHours` | `12` | |
-| `AutoUpdate` | `true` | Install new Vishwa Rekha releases automatically |
+| `AutoUpdate` | `"Ask"` | `Ask` = notify and install when you click, `Auto` = install silently, `Off` = never check |
 | `UpdateCheckHours` | `24` | |
 | `UpdateRepo` | `kunalchandmare/vishwa_rekha` | Where releases come from (the repository must be public) |
 

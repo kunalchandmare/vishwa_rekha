@@ -11,7 +11,7 @@
     * Checks Windows Update and Dell Command | Update for pending updates.
     * Writes status.json / events.json to %ProgramData%\VishwaRekha for the tray app.
 #>
-param([switch]$Force)
+param([switch]$Force, [switch]$InstallUpdate)
 
 $ErrorActionPreference = 'Continue'
 # Stay out of the way: everything this run starts (scans, Dell scan) inherits low priority.
@@ -68,7 +68,7 @@ $Config = @{
     DellCheckEveryHours      = [int](Get-Prop $cfgRaw 'DellCheckEveryHours' 12)
     DellAutoInstall          = [bool](Get-Prop $cfgRaw 'DellAutoInstall' $false)
     WindowsUpdateCheckHours  = [int](Get-Prop $cfgRaw 'WindowsUpdateCheckHours' 12)
-    AutoUpdate               = [bool](Get-Prop $cfgRaw 'AutoUpdate' $true)
+    AutoUpdate               = [string](Get-Prop $cfgRaw 'AutoUpdate' 'Ask')
     UpdateCheckHours         = [int](Get-Prop $cfgRaw 'UpdateCheckHours' 24)
     UpdateRepo               = [string](Get-Prop $cfgRaw 'UpdateRepo' 'kunalchandmare/vishwa_rekha')
     UpdateToken              = [string](Get-Prop $cfgRaw 'UpdateToken' '')
@@ -90,6 +90,10 @@ $State = @{
     WUStatus          = [string](Get-Prop $stRaw 'WUStatus' 'Not checked yet')
     LastDellSignature = [string](Get-Prop $stRaw 'LastDellSignature' '')
     LastAppUpdateCheck = [string](Get-Prop $stRaw 'LastAppUpdateCheck' '2000-01-01T00:00:00')
+    UpdateAvailable   = [string](Get-Prop $stRaw 'UpdateAvailable' '')
+    UpdateNotified    = [string](Get-Prop $stRaw 'UpdateNotified' '')
+    UpdatePage        = [string](Get-Prop $stRaw 'UpdatePage' '')
+    UpdateError       = [string](Get-Prop $stRaw 'UpdateError' '')
 }
 
 $events = @(Read-Json $EventsFile @())
@@ -369,44 +373,58 @@ if (-not $dcu) {
 $dellResult = if ($State.DellOk) { 'OK' } else { 'Warn' }
 Add-Check 'Dell drivers' $dellResult $State.DellStatus
 
-# ---------------------------------------------------------------- 7. App self-update
-# Installs the newest GitHub release of Vishwa Rekha. A release must contain
-# VishwaRekha-<version>.zip and VishwaRekha-<version>.zip.sha256 (built by the Release workflow).
-function Update-App {
-    $versionFile = Join-Path $AppDir 'version.txt'
-    $current = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { '0.0.0' }
+# ---------------------------------------------------------------- 7. App updates
+# Checks GitHub for a newer release. By default it only tells the user (tray
+# notification + overview row) and installs after they click "Install".
+# The tray asks for actions by dropping files in %ProgramData%\VishwaRekha\requests.
+$ReqDir = Join-Path $DataDir 'requests'
+if (-not (Test-Path $ReqDir)) {
+    New-Item -ItemType Directory $ReqDir -Force | Out-Null
+    & icacls.exe $ReqDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null     # Users may drop request files here
+}
+$reqInstall = $InstallUpdate -or (Test-Path (Join-Path $ReqDir 'install-update'))
+$reqCheck   = Test-Path (Join-Path $ReqDir 'check-update')
+Remove-Item (Join-Path $ReqDir '*') -Force -ErrorAction SilentlyContinue
+
+$versionFile = Join-Path $AppDir 'version.txt'
+$CurrentVersion = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { '0.0.0' }
+$updateMode = [string]$Config.AutoUpdate       # Ask (default) | Auto | Off ; true/false from older configs
+if ($updateMode -eq 'True') { $updateMode = 'Ask' } elseif ($updateMode -eq 'False') { $updateMode = 'Off' }
+
+function Get-LatestRelease {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $headers = @{ 'User-Agent' = 'VishwaRekha-Updater'; 'Accept' = 'application/vnd.github+json' }
-    if ($Config.UpdateToken) { $headers.Authorization = "Bearer $($Config.UpdateToken)" }
+    $h = @{ 'User-Agent' = 'VishwaRekha-Updater'; 'Accept' = 'application/vnd.github+json' }
+    if ($Config.UpdateToken) { $h.Authorization = "Bearer $($Config.UpdateToken)" }
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($Config.UpdateRepo)/releases/latest" -Headers $h -UseBasicParsing -TimeoutSec 30
+    $v = ($rel.tag_name -replace '^v', '').Trim()
+    [pscustomobject]@{
+        Version = $v; Page = $rel.html_url; Headers = $h
+        Zip = $rel.assets | Where-Object { $_.name -eq "VishwaRekha-$v.zip" } | Select-Object -First 1
+        Sha = $rel.assets | Where-Object { $_.name -eq "VishwaRekha-$v.zip.sha256" } | Select-Object -First 1
+    }
+}
 
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($Config.UpdateRepo)/releases/latest" -Headers $headers -UseBasicParsing -TimeoutSec 30
-    $latest = ($rel.tag_name -replace '^v', '').Trim()
-    if (-not $latest -or ([version]$latest -le [version]$current)) { return }
-
-    $zipAsset = $rel.assets | Where-Object { $_.name -eq "VishwaRekha-$latest.zip" } | Select-Object -First 1
-    $shaAsset = $rel.assets | Where-Object { $_.name -eq "VishwaRekha-$latest.zip.sha256" } | Select-Object -First 1
-    if (-not $zipAsset -or -not $shaAsset) { Write-Log "Release $latest has no package, skipping"; return }
-
-    $tmp = Join-Path $env:TEMP "VishwaRekha-update-$latest"
+function Install-Release($rel) {
+    if (-not $rel.Zip -or -not $rel.Sha) { throw "Release $($rel.Version) has no update package" }
+    $tmp = Join-Path $env:TEMP "VishwaRekha-update-$($rel.Version)"
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $tmp -Force | Out-Null
-    $dl = $headers.Clone(); $dl.Accept = 'application/octet-stream'
+    $dl = $rel.Headers.Clone(); $dl.Accept = 'application/octet-stream'
     $zip = Join-Path $tmp 'package.zip'
-    Invoke-WebRequest -Uri $zipAsset.url -Headers $dl -OutFile $zip -UseBasicParsing -TimeoutSec 300
-    $expected = ((Invoke-WebRequest -Uri $shaAsset.url -Headers $dl -UseBasicParsing -TimeoutSec 30).Content |
-                 ForEach-Object { if ($_ -is [byte[]]) { [Text.Encoding]::ASCII.GetString($_) } else { $_ } }).Trim().Split(' ')[0]
+    Invoke-WebRequest -Uri $rel.Zip.url -Headers $dl -OutFile $zip -UseBasicParsing -TimeoutSec 300
+    $shaFile = Join-Path $tmp 'package.sha256'
+    Invoke-WebRequest -Uri $rel.Sha.url -Headers $dl -OutFile $shaFile -UseBasicParsing -TimeoutSec 30
+    $expected = (Get-Content $shaFile -Raw).Trim().Split(' ')[0]
     $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
-    if ($actual -ne $expected) { throw "Checksum mismatch for $latest (expected $expected, got $actual)" }
+    if ($actual -ne $expected) { throw "Checksum mismatch for $($rel.Version)" }
 
     $out = Join-Path $tmp 'x'
     Expand-Archive -Path $zip -DestinationPath $out -Force
     $new = Get-ChildItem $out -Recurse -Filter 'Worker.ps1' | Select-Object -First 1
-    if (-not $new) { throw "Package $latest does not contain Worker.ps1" }
+    if (-not $new) { throw "Package $($rel.Version) does not contain Worker.ps1" }
     $pkgDir = $new.DirectoryName
-    $pkgVersion = (Get-Content (Join-Path $pkgDir 'version.txt') -Raw -ErrorAction Stop).Trim()
-    if ($pkgVersion -ne $latest) { throw "Package says $pkgVersion, release says $latest" }
+    if ((Get-Content (Join-Path $pkgDir 'version.txt') -Raw).Trim() -ne $rel.Version) { throw 'Package version does not match release' }
 
-    # Backup, then copy. config.json lives in ProgramData and is never touched.
     $backup = Join-Path $DataDir 'previous-version'
     Remove-Item $backup -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item $AppDir $backup -Recurse -Force
@@ -415,26 +433,57 @@ function Update-App {
     Get-ChildItem $AppDir | Unblock-File
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($k in 'VishwaRekha', 'VishwaRekha_is1') {
-        Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$k" -Name DisplayVersion -Value $latest -ErrorAction SilentlyContinue
+        Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$k" -Name DisplayVersion -Value $rel.Version -ErrorAction SilentlyContinue
     }
-    Add-Event 'Info' "Vishwa Rekha updated to $latest" "Updated from $current. New features are active now."
+    Add-Event 'Info' "Vishwa Rekha updated to $($rel.Version)" "Updated from $CurrentVersion."
+    $script:CurrentVersion = $rel.Version
+    $State.UpdateAvailable = ''
+    $State.UpdateNotified = ''
 }
 
-if ($Config.AutoUpdate -and ($Force -or (Hours-Since $State.LastAppUpdateCheck) -ge $Config.UpdateCheckHours)) {
-    try {
-        Update-App
-        $State.LastAppUpdateCheck = (Get-Date).ToString('s')
-    } catch { Write-Log "App update failed: $($_.Exception.Message)" }
+$due = $reqInstall -or $reqCheck -or $Force -or ((Hours-Since $State.LastAppUpdateCheck) -ge $Config.UpdateCheckHours)
+if ($updateMode -ne 'Off' -or $reqInstall -or $reqCheck) {
+    if ($due) {
+        try {
+            $rel = Get-LatestRelease
+            $State.LastAppUpdateCheck = (Get-Date).ToString('s')
+            $State.UpdateError = ''
+            if ($rel.Version -and ([version]$rel.Version -gt [version]$CurrentVersion)) {
+                $State.UpdateAvailable = $rel.Version
+                $State.UpdatePage = $rel.Page
+                if ($reqInstall -or $updateMode -eq 'Auto') {
+                    Install-Release $rel
+                } elseif ($State.UpdateNotified -ne $rel.Version) {
+                    Add-Event 'Update' "Vishwa Rekha $($rel.Version) is available" 'Click here to install it.'
+                    $State.UpdateNotified = $rel.Version
+                }
+            } else {
+                $State.UpdateAvailable = ''
+            }
+        } catch {
+            $State.UpdateError = $_.Exception.Message
+            Write-Log "Update check failed: $($_.Exception.Message)"
+        }
+    }
+}
+if ($State.UpdateAvailable -and ([version]$State.UpdateAvailable -gt [version]$CurrentVersion)) {
+    Add-Check 'Vishwa Rekha version' 'Warn' "$CurrentVersion, update $($State.UpdateAvailable) available"
+} elseif ($State.UpdateError) {
+    Add-Check 'Vishwa Rekha version' 'Warn' "$CurrentVersion (could not check for updates)"
+} else {
+    Add-Check 'Vishwa Rekha version' 'OK' "$CurrentVersion (latest)"
 }
 
 # ---------------------------------------------------------------- write status first
 function Save-All {
     $overall = 'Protected'
-    if ($Checks | Where-Object { $_.Result -eq 'Warn' }) { $overall = 'Attention' }
+    if ($Checks | Where-Object { $_.Result -eq 'Warn' -and $_.Name -ne 'Vishwa Rekha version' }) { $overall = 'Attention' }
     if ($Checks | Where-Object { $_.Result -eq 'Bad' })  { $overall = 'At risk' }
     Write-Json $StatusFile ([pscustomobject]@{
         Overall      = $overall
         Step         = $null
+        Version      = $CurrentVersion
+        UpdateAvailable = $State.UpdateAvailable
         LastRun      = (Get-Date).ToString('s')
         Checks       = @($Checks)
         DellUpdates  = @($State.DellUpdates)

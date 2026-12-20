@@ -310,7 +310,7 @@ $btnStop.Enabled = $false
 function Save-TestResult($lines) {
     Write-Json $script:Test.Result ([pscustomobject]@{
         WindowState = [string]$script:StateAtShow; Visible = $script:VisibleAtShow
-        Loaded = $script:LoadedCount; Results = @($lines)
+        Loaded = $script:LoadedCount; Results = [string[]]@($lines | ForEach-Object { [string]$_ })   # plain strings: 5.1 would serialise Get-Content extras
     })
 }
 $script:StateAtShow = ''; $script:VisibleAtShow = $false; $script:LoadedCount = 0; $script:TestStarted = $false

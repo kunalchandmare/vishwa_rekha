@@ -19,10 +19,7 @@ $AppDir     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ReqDir     = Join-Path $DataDir 'requests'
 New-Item -ItemType Directory (Split-Path $SeenFile) -Force | Out-Null
 
-function Read-Json([string]$Path) {
-    if (Test-Path $Path) { try { return Get-Content $Path -Raw -ErrorAction Stop | ConvertFrom-Json } catch { } }
-    return $null
-}
+. (Join-Path $AppDir 'Common.ps1')
 
 $script:LastSeen = 0
 if (Test-Path $SeenFile) { [int]::TryParse((Get-Content $SeenFile -Raw).Trim(), [ref]$script:LastSeen) | Out-Null }
@@ -48,7 +45,13 @@ $tray.Icon = $icons['Protected']
 $tray.Text = 'Vishwa Rekha: starting...'
 $tray.Visible = $true
 
+$script:PendingSince = $null     # when the user asked for a check (for progress display)
+$script:PendingRun = ''
 function Start-Check([switch]$Quiet) {
+    $st = Read-Json $StatusFile
+    $script:PendingRun = if ($st) { [string]$st.LastRun } else { '' }
+    $script:PendingSince = Get-Date
+    if ($timer) { $timer.Interval = 5000 }
     # The installer lets normal users start the SYSTEM task; fall back to elevation.
     $null = & schtasks.exe /Run /TN '\VishwaRekha\WorkerNow' 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -202,8 +205,11 @@ function Show-Overview {
     $sub = New-Object System.Windows.Forms.Label
     $sub.Location = '14,42'; $sub.Size = '480,18'; $sub.ForeColor = 'DimGray'
 
+    $pb = New-Object System.Windows.Forms.ProgressBar
+    $pb.Location = '14,60'; $pb.Size = '476,6'; $pb.Style = 'Marquee'; $pb.MarqueeAnimationSpeed = 25; $pb.Visible = $false
+
     $lv = New-Object System.Windows.Forms.ListView
-    $lv.Location = '12,64'; $lv.Size = '480,230'; $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HeaderStyle = 'None'
+    $lv.Location = '12,70'; $lv.Size = '480,224'; $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HeaderStyle = 'None'
     [void]$lv.Columns.Add('', 20); [void]$lv.Columns.Add('Check', 185); [void]$lv.Columns.Add('Detail', 185); [void]$lv.Columns.Add('Action', 85)
     $lv.ShowItemToolTips = $true; $lv.Activation = 'OneClick'; $lv.Cursor = [System.Windows.Forms.Cursors]::Hand
     $lv.Add_ItemActivate({ $sel = $this.SelectedItems; if ($sel.Count -and $sel[0].Tag) { Invoke-Fix $sel[0].Tag; Update-Overview } })
@@ -213,7 +219,7 @@ function Show-Overview {
     $box = New-Object System.Windows.Forms.TextBox
     $box.Location = '12,320'; $box.Size = '480,110'; $box.Multiline = $true; $box.ReadOnly = $true; $box.ScrollBars = 'Vertical'
 
-    $f.Controls.AddRange(@($head, $sub, $lv, $evLabel, $box))
+    $f.Controls.AddRange(@($head, $sub, $pb, $lv, $evLabel, $box))
     $buttons = @(
         @('Check now',     { Start-Check; Update-Overview }),
         @('Clean up apps', { Open-Cleanup }),
@@ -225,23 +231,41 @@ function Show-Overview {
         $b = New-Object System.Windows.Forms.Button
         $b.Text = $bd[0]; $b.Location = "$x,442"; $b.Size = '115,28'; $b.Add_Click($bd[1])
         $f.Controls.Add($b); $x += 121
+        if ($bd[0] -eq 'Check now') { $checkBtn = $b }
     }
     $f.Add_FormClosed({
         $script:Ov.Form.Dispose(); $script:Ov = $null
-        $timer.Interval = 30000
+        if (-not $script:PendingSince -and $null -eq $script:AwaitUpdate) { $timer.Interval = 30000 }
         Reduce-Memory
     })
-    $script:Ov = [pscustomobject]@{ Form = $f; Head = $head; Sub = $sub; List = $lv; Box = $box; Stamp = '' }
+    $script:Ov = [pscustomobject]@{ Form = $f; Head = $head; Sub = $sub; Bar = $pb; Check = $checkBtn; List = $lv; Box = $box; Stamp = '' }
     Update-Overview
     $timer.Interval = 5000          # refresh quickly only while the window is open
     $f.Show(); $f.Activate()
+}
+
+function Test-Busy($status) {
+    if ($status -and $status.Step) { return $true }
+    if ($script:PendingSince) {
+        $changed = $status -and ([string]$status.LastRun -ne $script:PendingRun)
+        if ($changed -or ((Get-Date) - $script:PendingSince).TotalMinutes -gt 3) {
+            $script:PendingSince = $null
+            if (-not $script:Ov -and $null -eq $script:AwaitUpdate) { $timer.Interval = 30000 }
+            return $false
+        }
+        return $true
+    }
+    return $false
 }
 
 function Update-Overview {
     $o = $script:Ov
     if (-not $o -or $o.Form.IsDisposed) { return }
     $status = Read-Json $StatusFile
-    $stamp = if ($status) { "$($status.LastRun)|$($status.Step)|$($status.Checks.Count)" } else { 'none' }
+    $busy = Test-Busy $status
+    $o.Bar.Visible = [bool]$busy
+    $o.Check.Enabled = -not $busy
+    $stamp = if ($status) { "$($status.LastRun)|$($status.Step)|$(@($status.Checks).Count)|$busy" } else { "none|$busy" }
     $evStamp = if (Test-Path $EventsFile) { (Get-Item $EventsFile).LastWriteTimeUtc.Ticks } else { 0 }
     if ("$stamp|$evStamp" -eq $o.Stamp) { return }      # nothing changed: do no work
     $o.Stamp = "$stamp|$evStamp"
@@ -249,7 +273,7 @@ function Update-Overview {
     if ($status) {
         $o.Head.Text = "Status: $($status.Overall)"
         $o.Head.ForeColor = switch ($status.Overall) { 'Protected' { 'ForestGreen' } 'Attention' { 'DarkOrange' } 'Checking' { 'RoyalBlue' } default { 'Firebrick' } }
-        $o.Sub.Text = if ($status.Step) { "Checking now: $($status.Step)..." } else { "Last check $($status.LastRun.Replace('T',' '))   |   Last scan $([string]$status.LastQuickScan -replace 'T',' ' -replace '^2000.*','not yet')" }
+        $o.Sub.Text = if ($status.Step) { "Checking now: $($status.Step)..." } elseif ($busy) { 'Starting the check...' } else { "Last check $($status.LastRun.Replace('T',' '))   |   Last scan $([string]$status.LastQuickScan -replace 'T',' ' -replace '^2000.*','not yet')" }
     } else {
         $o.Head.Text = 'Status: starting first check...'; $o.Head.ForeColor = 'RoyalBlue'
         $o.Sub.Text = 'Results appear here within a minute.'
@@ -272,8 +296,8 @@ function Update-Overview {
         }
     }
     $o.List.EndUpdate()
-    $events = @(Read-Json $EventsFile)
-    $lines = @($events | Where-Object { $_ } | Sort-Object Id -Descending | Select-Object -First 15 | ForEach-Object { "$($_.Time.Replace('T',' '))  $($_.Title)" })
+    $events = Read-JsonList $EventsFile
+    $lines = @($events | Where-Object { $_ } | Sort-Object { [int]$_.Id } -Descending | Select-Object -First 15 | ForEach-Object { "$($_.Time.Replace('T',' '))  $($_.Title)" })
     $o.Box.Text = if ($lines.Count) { $lines -join "`r`n" } else { 'Nothing yet. All quiet.' }
 }
 
@@ -325,13 +349,13 @@ function Update-Tray {
     if ($status) {
         $tray.Icon = $icons[$status.Overall]
         if (-not $tray.Icon) { $tray.Icon = $icons['Protected'] }
-        $t = "Vishwa Rekha: $($status.Overall)"
+        $t = if ($status.Step) { "Vishwa Rekha: checking $($status.Step)" } else { "Vishwa Rekha: $($status.Overall)" }
         $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
     }
     Test-UpdateCheckDone $status
-    $events = @(Read-Json $EventsFile | Where-Object { $_ -and $_.Id -gt $script:LastSeen } | Sort-Object Id)
+    $events = @(Read-JsonList $EventsFile | Where-Object { $_ -and [int]$_.Id -gt $script:LastSeen } | Sort-Object { [int]$_.Id })
     if ($events.Count -gt 0) {
-        $script:LastSeen = ($events | Select-Object -Last 1).Id
+        $script:LastSeen = [int]($events | Select-Object -Last 1).Id
         Set-Content -Path $SeenFile -Value $script:LastSeen
         if ($script:FirstRun) { $script:FirstRun = $false; return }   # don't replay history on first launch
         $important = @($events | Where-Object { $_.Level -eq 'Bad' })

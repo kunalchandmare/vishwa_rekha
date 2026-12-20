@@ -24,7 +24,7 @@ Write-Host '== Vishwa Rekha setup ==' -ForegroundColor Cyan
 New-Item -ItemType Directory $AppDir, $DataDir -Force | Out-Null
 $sameDir = (Resolve-Path $Src).Path.TrimEnd('\') -ieq $AppDir.TrimEnd('\')
 if (-not $sameDir) {
-foreach ($f in 'Worker.ps1', 'Tray.ps1', 'Launch-Tray.vbs', 'Uninstall.ps1', 'AppCleanup.ps1', 'Remove-Apps.ps1', 'version.txt', 'vishwa-rekha.ico', 'vishwa-rekha-warn.ico', 'vishwa-rekha-risk.ico') {
+foreach ($f in (Get-ChildItem $Src -File | Where-Object { $_.Extension -ne '.cmd' -and $_.Name -ne 'config.json' } | ForEach-Object { $_.Name })) {
     Copy-Item (Join-Path $Src $f) $AppDir -Force
 }
 }
@@ -34,6 +34,9 @@ Get-ChildItem $AppDir | Unblock-File
 # Only admins/SYSTEM may change the program; users may read status files.
 & icacls.exe $AppDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 & icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+# Users may drop request files (check/install update, clean-up progress) here
+New-Item -ItemType Directory (Join-Path $DataDir 'requests') -Force | Out-Null
+& icacls.exe (Join-Path $DataDir 'requests') /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
 Write-Host "Installed to $AppDir"
 
 # 2. Background worker: SYSTEM, at startup + every 2 hours

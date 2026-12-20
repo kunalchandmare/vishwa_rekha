@@ -5,6 +5,9 @@
 | Checks | PR, push to main | Parse PowerShell scripts | Every `src/*.ps1` parses in Windows PowerShell 5.1 |
 | | | Lint PowerShell | PSScriptAnalyzer finds no errors |
 | | | Check version.txt | `src/version.txt` is `x.y.z` |
+| Integration tests | PR, push to main | JSON helpers and removal advice rules | Windows PowerShell 5.1 reads/writes JSON lists correctly; known apps get the right advice; inventory of the runner |
+| | | Bulk uninstall of test apps | Registers 3 fake apps, removes them in one run, checks progress lines and that they are really gone |
+| | | Install, first check, update request, tray, uninstall | Full install as on a real PC, first SYSTEM check completes, tray request files work, tray starts, uninstall leaves nothing |
 | Release | `src/version.txt` or `installer/` changes on main, or run by hand | Read version | Stops if that version is already released |
 | | | Build update package | `VishwaRekha-X.Y.Z.zip` + `.sha256`, used by installed apps to self-update |
 | | | Build setup EXE | `VishwaRekha-Setup-X.Y.Z.exe` with Inno Setup (`installer/VishwaRekha.iss`) |

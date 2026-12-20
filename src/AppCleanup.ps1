@@ -1,130 +1,116 @@
 <#
   Vishwa Rekha - Clean up apps.
   Lists installed apps, recommends the ones that are safe to remove (trialware,
-  adware, junk "optimisers", promo games), protects anything Windows or your
+  adware, junk "optimisers", promo games), locks anything Windows or your
   hardware needs, and uninstalls a bulk selection with a single admin prompt.
-  Runs only when opened from the tray, so it costs nothing in the background.
+  Runs only while the window is open, so it costs nothing in the background.
 #>
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+$created = $false
+$single = New-Object System.Threading.Mutex($true, 'Local\VishwaRekhaCleanup', [ref]$created)
+if (-not $created) { exit 0 }      # already open
+
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-
-# ------------------------------------------------------------ rules
-# Safe to remove: removing these never affects Windows, drivers or performance
-# (most of them improve it). Each entry: name pattern => reason.
-$Recommend = [ordered]@{
-    'McAfee|Norton|Avast|AVG |AVG$|Avira|Kaspersky|Bitdefender|Total ?AV|TotalAV|Segurazo|ByteFence|Shield Antivirus' = 'Extra antivirus/trial. Slows the PC and clashes with Defender, which already protects you'
-    'Driver ?Booster|Driver ?Easy|DriverPack|Driver Support|Driver Updater|DriverFix|Driver Genius'                     = 'Driver "updater" junk. Dell Command | Update does this safely'
-    'Advanced ?SystemCare|PC Cleaner|PC Optimizer|Reimage|Restoro|Fortect|Outbyte|PC Accelerate|SlimCleaner|WinZip System Utilities|Glary Utilities|Wise Care|CCleaner|Iolo|System Mechanic|OneSafe|Reg ?Clean|RegCure' = '"PC cleaner/optimiser". Not needed on Windows 10/11, often nags or bundles adware'
-    'WildTangent|Candy ?Crush|Bubble Witch|Farm Heroes|March of Empires|Hidden City|Royal Revolt|Asphalt|Legend of Solgard|Disney Magic Kingdoms|Township|Gardenscapes|Homescapes|Fishdom|June''s Journey|Spades|Hearts Deluxe' = 'Pre-installed promotional game'
-    'Booking\.com|Amazon(?! Web)|TikTok|Disney\+|Netflix Trial|ExpressVPN|Dropbox (Promotion|Offer)|Adobe Offers|Evernote Trial|Hulu|Picsart|Clipchamp Trial' = 'Pre-installed promotional app'
-    'OneLaunch|Wave Browser|Shift Browser|WebNavigator|Web Companion|Ask Toolbar|Babylon|Conduit|Yahoo.*Toolbar|Bing Bar|Search Protect|Hola|Akamai NetSession|Chromium$' = 'Adware / browser hijacker'
-    'Dell Digital Delivery|Dell Customer Connect|Dell Product Registration|Dell Mobile Connect|Dell Getting Started|Dell Update$' = 'Dell extra you do not need (Dell Command | Update covers drivers)'
-    'WinZip(?! System)|WinRAR.*Trial' = 'Trial software'
-    'Microsoft\.?(BingNews|BingWeather|GetHelp|Getstarted|MicrosoftOfficeHub|SolitaireCollection|WindowsFeedbackHub|ZuneVideo|MixedReality\.Portal|SkypeApp|3DBuilder|Microsoft3DViewer|Print3D|Messaging|OneConnect|BingSports|BingFinance)' = 'Built-in extra app. Safe to remove, can be reinstalled from the Store'
-}
-
-# Never offered for removal: Windows, runtimes, drivers, security, Dell tools that matter.
-$Protect = 'Microsoft Visual C\+\+|\.NET|Windows (SDK|Driver|Software Development|App Runtime|Subsystem)|Microsoft Edge|WebView2|Microsoft Update Health|Windows PC Health|' +
-           'Intel|Realtek|NVIDIA|AMD |AMD$|Radeon|Qualcomm|Killer|Synaptics|ELAN|Alps|Cirrus|Conexant|Waves|MaxxAudio|Broadcom|MediaTek|Rivet|Thunderbolt|' +
-           'Driver|Chipset|Firmware|BIOS|Bluetooth|Wireless|Wi-?Fi|Graphics|Audio|Touchpad|Fingerprint|Camera|' +
-           'Dell Command|Dell SupportAssist OS Recovery|Dell Power Manager|Dell Optimizer|Dell Pair|Dell Peripheral|Dell Trusted Device|Dell Encryption|Dell Security|' +
-           'Microsoft Defender|Windows Defender|Vishwa Rekha|Microsoft\.(WindowsStore|StorePurchaseApp|DesktopAppInstaller|VCLibs|UI\.Xaml|NET|WindowsTerminal|SecHealthUI|Windows\.Photos|WindowsCalculator|WindowsNotepad|Paint|ScreenSketch|HEIFImageExtension|HEVCVideoExtension|VP9VideoExtensions|WebMediaExtensions|WebpImageExtension|RawImageExtension|AV1VideoExtension)'
-
-function Get-Advice([string]$Name) {
-    if ($Name -match $Protect -and $Name -notmatch 'Driver ?Booster|Driver ?Easy|DriverPack|Driver Support|Driver Updater|DriverFix|Driver Genius') {
-        return @{ Kind = 'Keep'; Reason = 'Needed by Windows or your hardware' }
-    }
-    foreach ($k in $Recommend.Keys) { if ($Name -match $k) { return @{ Kind = 'Recommended'; Reason = $Recommend[$k] } } }
-    return @{ Kind = 'Yours'; Reason = 'Your app. Remove only if you no longer use it' }
-}
-
-# ------------------------------------------------------------ inventory
-function Get-InstalledApps {
-    $list = New-Object System.Collections.ArrayList
-    $roots = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
-             'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
-    $seen = @{}
-    foreach ($root in $roots) {
-        foreach ($k in (Get-ChildItem $root -ErrorAction SilentlyContinue)) {
-            $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
-            if (-not $p.DisplayName -or -not $p.UninstallString) { continue }
-            if ($p.SystemComponent -eq 1 -or $p.ParentKeyName -or $p.ReleaseType -match 'Update|Hotfix') { continue }
-            $key = "$($p.DisplayName)|$($p.DisplayVersion)"
-            if ($seen[$key]) { continue }; $seen[$key] = $true
-            $adv = Get-Advice $p.DisplayName
-            [void]$list.Add([pscustomobject]@{
-                Type = 'Win32'; Name = [string]$p.DisplayName; Publisher = [string]$p.Publisher
-                SizeMB = if ($p.EstimatedSize) { [math]::Round($p.EstimatedSize / 1024) } else { $null }
-                Uninstall = [string]$p.UninstallString; Quiet = [string]$p.QuietUninstallString
-                Msi = ($p.WindowsInstaller -eq 1); ProductCode = $k.PSChildName
-                PerUser = $root -like 'HKCU:*'
-                Kind = $adv.Kind; Reason = $adv.Reason; Package = $null
-            })
-        }
-    }
-    try {
-        foreach ($a in (Get-AppxPackage -ErrorAction Stop | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -eq 'Store' })) {
-            $adv = Get-Advice $a.Name
-            if ($adv.Kind -eq 'Yours') { $adv = @{ Kind = 'Yours'; Reason = 'Store app. Remove only if you no longer use it' } }
-            [void]$list.Add([pscustomobject]@{
-                Type = 'Store'; Name = ($a.Name -replace '^[^.]+\.', '' ); Publisher = ($a.Publisher -replace '^CN=([^,]+).*', '$1')
-                SizeMB = $null; Uninstall = $null; Quiet = $null; Msi = $false; ProductCode = $null; PerUser = $true
-                Kind = $adv.Kind; Reason = $adv.Reason; Package = $a.PackageFullName
-            })
-        }
-    } catch { }
-    return $list | Sort-Object @{ e = { @{ Recommended = 0; Yours = 1; Keep = 2 }[$_.Kind] } }, Name
-}
+. (Join-Path $AppDir 'Common.ps1')
 
 # ------------------------------------------------------------ window
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Vishwa Rekha - Clean up apps'
-$form.Size = New-Object System.Drawing.Size(860, 600)
-$form.MinimumSize = New-Object System.Drawing.Size(700, 400)
+$form.Size = New-Object System.Drawing.Size(880, 620)
+$form.MinimumSize = New-Object System.Drawing.Size(720, 420)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $ico = Join-Path $AppDir 'vishwa-rekha.ico'
 if (Test-Path $ico) { $form.Icon = New-Object System.Drawing.Icon($ico) }
 
 $info = New-Object System.Windows.Forms.Label
-$info.Dock = 'Top'; $info.Height = 40; $info.Padding = '10,6,10,0'
-$info.Text = "Green = safe to remove (no effect on Windows or speed, usually makes it faster). Grey = needed by Windows or your hardware, locked.`nTick the apps to remove, then click Uninstall selected. A restore point is made first."
-$form.Controls.Add($info)
+$info.Dock = 'Top'; $info.Height = 42; $info.Padding = '10,6,10,0'
+$info.Text = "Green = safe to remove: no effect on Windows, drivers or speed (usually makes the PC faster). Grey = needed by Windows or your hardware, locked.`nTick the apps to remove, then click Uninstall selected. One admin prompt covers all of them and a restore point is made first."
 
 $lv = New-Object System.Windows.Forms.ListView
-$lv.Dock = 'Fill'; $lv.View = 'Details'; $lv.CheckBoxes = $true; $lv.FullRowSelect = $true; $lv.ShowGroups = $true
-[void]$lv.Columns.Add('App', 260); [void]$lv.Columns.Add('Publisher', 150); [void]$lv.Columns.Add('Size', 60, 'Right'); [void]$lv.Columns.Add('Advice', 340)
+$lv.Dock = 'Fill'; $lv.View = 'Details'; $lv.CheckBoxes = $true; $lv.FullRowSelect = $true; $lv.ShowGroups = $true; $lv.ShowItemToolTips = $true
+[void]$lv.Columns.Add('App', 270); [void]$lv.Columns.Add('Publisher', 150); [void]$lv.Columns.Add('Size', 65, 'Right'); [void]$lv.Columns.Add('Advice', 345)
 $gRec  = New-Object System.Windows.Forms.ListViewGroup('Recommended to remove (safe)')
-$gYour = New-Object System.Windows.Forms.ListViewGroup('Your apps')
+$gYour = New-Object System.Windows.Forms.ListViewGroup('Your apps (remove only if you no longer use them)')
 $gKeep = New-Object System.Windows.Forms.ListViewGroup('Keep (needed by Windows or hardware)')
 [void]$lv.Groups.AddRange(@($gRec, $gYour, $gKeep))
-$form.Controls.Add($lv)
-$lv.BringToFront()
+
+# Progress area: text + bar, always visible at the bottom
+$progPanel = New-Object System.Windows.Forms.Panel
+$progPanel.Dock = 'Bottom'; $progPanel.Height = 46; $progPanel.Padding = '10,4,10,4'
+$progText = New-Object System.Windows.Forms.Label
+$progText.Dock = 'Top'; $progText.Height = 18; $progText.Text = 'Loading installed apps...'
+$progBar = New-Object System.Windows.Forms.ProgressBar
+$progBar.Dock = 'Bottom'; $progBar.Height = 16; $progBar.Style = 'Marquee'; $progBar.MarqueeAnimationSpeed = 30
+$progPanel.Controls.AddRange(@($progText, $progBar))
 
 $bar = New-Object System.Windows.Forms.FlowLayoutPanel
 $bar.Dock = 'Bottom'; $bar.Height = 44; $bar.Padding = '8,6,8,6'; $bar.FlowDirection = 'LeftToRight'
-$form.Controls.Add($bar)
 function New-Button([string]$Text, [int]$Width, [scriptblock]$Click) {
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $Text; $b.Width = $Width; $b.Height = 30; $b.Add_Click($Click); $bar.Controls.Add($b); return $b
 }
-$status = New-Object System.Windows.Forms.Label
-$status.AutoSize = $false; $status.Width = 230; $status.Height = 30; $status.TextAlign = 'MiddleLeft'
 
+$form.Controls.Add($lv)
+$form.Controls.Add($info)
+$form.Controls.Add($bar)
+$form.Controls.Add($progPanel)
+$lv.BringToFront()
+
+function Set-Progress([string]$Text, [int]$Value = -1, [int]$Max = 0) {
+    $progText.Text = $Text
+    if ($Value -lt 0) { $progBar.Style = 'Marquee'; $progBar.Visible = $true }
+    elseif ($Max -gt 0) { $progBar.Style = 'Continuous'; $progBar.Maximum = $Max; $progBar.Value = [Math]::Min($Value, $Max); $progBar.Visible = $true }
+    else { $progBar.Visible = $false }
+}
+function Set-Busy([bool]$Busy) {
+    $script:Busy = $Busy
+    $lv.Enabled = -not $Busy
+    foreach ($c in $bar.Controls) { $c.Enabled = -not $Busy }
+    $form.UseWaitCursor = $Busy
+    if (-not $Busy) { Update-Count }
+}
+
+# ------------------------------------------------------------ loading (in the background, window stays responsive)
+$script:Busy = $false
 $script:Loading = $false
+$script:LoadJob = $null
+$loadTimer = New-Object System.Windows.Forms.Timer
+$loadTimer.Interval = 300
+$loadTimer.Add_Tick({
+    $j = $script:LoadJob
+    if (-not $j -or -not $j.Handle.IsCompleted) { return }
+    $loadTimer.Stop()
+    $apps = @()
+    try { $apps = @($j.PS.EndInvoke($j.Handle)) } catch { }
+    $err = if ($j.PS.Streams.Error.Count) { $j.PS.Streams.Error[0].ToString() } else { '' }
+    $j.PS.Dispose(); $script:LoadJob = $null
+    Fill-List $apps
+    Set-Busy $false
+    if (-not $apps.Count) { Set-Progress "Could not read installed apps. $err" 0 0 }
+})
+
 function Load-List {
+    Set-Busy $true
+    Set-Progress 'Loading installed apps...'
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript(". '$((Join-Path $AppDir 'AppInventory.ps1').Replace("'", "''"))'; Get-InstalledApps")
+    $script:LoadJob = [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+    $loadTimer.Start()
+}
+
+function Fill-List($apps) {
     $script:Loading = $true
     $lv.BeginUpdate(); $lv.Items.Clear()
-    foreach ($a in Get-InstalledApps) {
-        $it = New-Object System.Windows.Forms.ListViewItem($a.Name)
-        [void]$it.SubItems.Add($a.Publisher)
+    foreach ($a in $apps) {
+        $it = New-Object System.Windows.Forms.ListViewItem([string]$a.Name)
+        [void]$it.SubItems.Add([string]$a.Publisher)
         [void]$it.SubItems.Add($(if ($a.SizeMB) { "$($a.SizeMB) MB" } else { '' }))
-        [void]$it.SubItems.Add($a.Reason)
-        $it.Tag = $a; $it.ToolTipText = $a.Reason
+        [void]$it.SubItems.Add([string]$a.Reason)
+        $it.Tag = $a; $it.ToolTipText = [string]$a.Reason
         switch ($a.Kind) {
             'Recommended' { $it.Group = $gRec; $it.ForeColor = 'ForestGreen' }
             'Keep'        { $it.Group = $gKeep; $it.ForeColor = 'Gray' }
@@ -132,30 +118,45 @@ function Load-List {
         }
         [void]$lv.Items.Add($it)
     }
-    $lv.EndUpdate(); $lv.ShowItemToolTips = $true
+    $lv.EndUpdate()
     $script:Loading = $false
-    Update-Count
+    $rec = @($apps | Where-Object { $_.Kind -eq 'Recommended' }).Count
+    Set-Progress "$($apps.Count) apps found, $rec recommended to remove." 0 0
 }
-function Update-Count { $n = $lv.CheckedItems.Count; $btnGo.Text = "Uninstall selected ($n)"; $btnGo.Enabled = ($n -gt 0) }
 
-$lv.Add_ItemCheck({ param($s, $e) if ($s.Items[$e.Index].Tag.Kind -eq 'Keep') { $e.NewValue = $e.CurrentValue } })
+function Update-Count {
+    $n = $lv.CheckedItems.Count
+    $btnGo.Text = "Uninstall selected ($n)"; $btnGo.Enabled = ($n -gt 0 -and -not $script:Busy)
+}
+
+$lv.Add_ItemCheck({ param($s, $e) $t = $s.Items[$e.Index].Tag; if ($t -and $t.Kind -eq 'Keep') { $e.NewValue = $e.CurrentValue } })
 $lv.Add_ItemChecked({ if (-not $script:Loading) { Update-Count } })
 
-[void](New-Button 'Select recommended' 140 { foreach ($i in $lv.Items) { if ($i.Tag.Kind -eq 'Recommended') { $i.Checked = $true } } })
-[void](New-Button 'Clear' 70 { foreach ($i in $lv.CheckedItems) { $i.Checked = $false } })
-$btnGo = New-Button 'Uninstall selected (0)' 160 { Start-Removal }
-[void](New-Button 'Refresh' 70 { Load-List })
-$bar.Controls.Add($status)
+[void](New-Button 'Select recommended' 140 {
+    $script:Loading = $true
+    foreach ($i in $lv.Items) { if ($i.Tag.Kind -eq 'Recommended') { $i.Checked = $true } }
+    $script:Loading = $false; Update-Count
+})
+[void](New-Button 'Clear' 70 { $script:Loading = $true; foreach ($i in @($lv.CheckedItems)) { $i.Checked = $false }; $script:Loading = $false; Update-Count })
+$btnGo = New-Button 'Uninstall selected (0)' 170 { Start-Removal }
+[void](New-Button 'Refresh' 80 { Load-List })
+[void](New-Button 'Open log' 80 { $log = Join-Path $env:ProgramData 'VishwaRekha\cleanup.log'; if (Test-Path $log) { Start-Process notepad.exe $log } })
 
 # ------------------------------------------------------------ removal
 $script:Proc = $null
 $script:ResultFile = $null
+$script:Total = 0
 $watch = New-Object System.Windows.Forms.Timer
-$watch.Interval = 1500
+$watch.Interval = 700
 $watch.Add_Tick({
-    if ($script:ResultFile -and (Test-Path $script:ResultFile)) {
-        $done = @(Get-Content $script:ResultFile -ErrorAction SilentlyContinue).Count
-        $status.Text = "Removing... $done done"
+    $lines = @()
+    if ($script:ResultFile -and (Test-Path $script:ResultFile)) { $lines = @(Get-Content $script:ResultFile -ErrorAction SilentlyContinue) }
+    $done = @($lines | Where-Object { $_ -match '^(OK|FAILED)\t' }).Count
+    $cur  = $lines | Where-Object { $_ -match '^(START|STEP)\t' } | Select-Object -Last 1
+    if ($cur) {
+        $parts = $cur -split "`t"
+        $txt = if ($parts[0] -eq 'STEP') { $parts[1] } else { "Removing $([Math]::Min($done + 1, $script:Total)) of $($script:Total): $($parts[1])..." }
+        Set-Progress $txt $done $script:Total
     }
     if ($script:Proc -and $script:Proc.HasExited) {
         $watch.Stop(); $script:Proc = $null
@@ -164,52 +165,61 @@ $watch.Add_Tick({
 })
 
 function Start-Removal {
-    $sel = @($lv.CheckedItems | ForEach-Object { $_.Tag })
+    $sel = @($lv.CheckedItems | ForEach-Object { $_.Tag } | Where-Object { $_.Kind -ne 'Keep' })
     if (-not $sel.Count) { return }
     $names = ($sel | Select-Object -First 15 | ForEach-Object { " - $($_.Name)" }) -join "`n"
     if ($sel.Count -gt 15) { $names += "`n ... and $($sel.Count - 15) more" }
-    $ok = [System.Windows.Forms.MessageBox]::Show("Uninstall these $($sel.Count) app(s)?`n`n$names`n`nA restore point is created first. Some apps may show their own uninstall window.",
+    $ok = [System.Windows.Forms.MessageBox]::Show("Uninstall these $($sel.Count) app(s)?`n`n$names`n`nA restore point is created first. A few apps may still show their own uninstall window; finish it to continue.",
           'Vishwa Rekha', 'YesNo', 'Question')
     if ($ok -ne 'Yes') { return }
 
-    $btnGo.Enabled = $false; $lv.Enabled = $false
-    $work = Join-Path $env:TEMP ("VishwaRekha-cleanup-" + [guid]::NewGuid().ToString('N'))
+    # A folder both this window and the elevated helper can use
+    $base = Join-Path $env:ProgramData 'VishwaRekha\requests'
+    if (-not (Test-Path $base)) { $base = $env:TEMP }
+    $work = Join-Path $base ("cleanup-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $work -Force | Out-Null
     $script:ResultFile = Join-Path $work 'results.txt'
-
-    # Store apps and per-user apps are removed as you, everything else in one elevated run.
-    foreach ($a in @($sel | Where-Object { $_.Type -eq 'Store' })) {
-        try { Remove-AppxPackage -Package $a.Package -ErrorAction Stop; Add-Content $script:ResultFile "OK`t$($a.Name)" }
-        catch { Add-Content $script:ResultFile "FAILED`t$($a.Name)`t$($_.Exception.Message)" }
-    }
-    $win32 = @($sel | Where-Object { $_.Type -eq 'Win32' })
-    if (-not $win32.Count) { Finish-Removal; return }
+    New-Item -ItemType File $script:ResultFile -Force | Out-Null
     $queue = Join-Path $work 'queue.json'
-    $win32 | ConvertTo-Json -Depth 3 | Set-Content $queue -Encoding UTF8
+    Write-Json $queue @($sel)
+    $script:Total = $sel.Count
+
+    Set-Busy $true
+    Set-Progress 'Waiting for you to accept the admin prompt...' 0 $script:Total
     try {
         $script:Proc = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\Remove-Apps.ps1`"",
             '-Queue', "`"$queue`"", '-Results', "`"$($script:ResultFile)`"")
-        $status.Text = 'Removing...'
         $watch.Start()
     } catch {
-        $status.Text = 'Cancelled (admin prompt declined)'
-        $btnGo.Enabled = $true; $lv.Enabled = $true
+        Set-Busy $false
+        Set-Progress 'Cancelled: the admin prompt was declined.' 0 0
     }
 }
 
 function Finish-Removal {
     $lines = @(Get-Content $script:ResultFile -ErrorAction SilentlyContinue)
-    $ok = @($lines | Where-Object { $_ -like 'OK*' }).Count
-    $failed = @($lines | Where-Object { $_ -like 'FAILED*' } | ForEach-Object { ($_ -split "`t")[1] })
-    $msg = "$ok app(s) removed."
-    if ($failed.Count) { $msg += "`n`nCould not remove:`n - " + ($failed -join "`n - ") + "`n`nYou can remove these in Settings > Apps." }
-    if ($lines -match 'REBOOT') { $msg += "`n`nRestart your PC to finish." }
+    $ok = @($lines | Where-Object { $_ -match '^OK\t' }).Count
+    $failed = @($lines | Where-Object { $_ -match '^FAILED\t' } | ForEach-Object { $p = $_ -split "`t"; "$($p[1]) ($($p[2]))" })
+    if (-not ($lines | Where-Object { $_ -match '^(OK|FAILED)\t' })) {
+        $msg = "The uninstall helper stopped before removing anything.`nClick 'Open log' for details."
+    } else {
+        $msg = "$ok of $($script:Total) app(s) removed."
+        if ($failed.Count) { $msg += "`n`nNot removed:`n - " + ($failed -join "`n - ") + "`n`nYou can try these again, or remove them in Settings > Apps." }
+        if ($lines -match '^REBOOT') { $msg += "`n`nRestart your PC to finish." }
+    }
+    Set-Busy $false
+    Set-Progress "Done: $ok removed, $($failed.Count) not removed." 0 0
+    try { Remove-Item (Split-Path $script:ResultFile) -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     [void][System.Windows.Forms.MessageBox]::Show($msg, 'Vishwa Rekha', 'OK', 'Information')
-    $status.Text = "$ok removed, $($failed.Count) failed"
-    $lv.Enabled = $true
     Load-List
 }
 
-$form.Add_Shown({ $form.Refresh(); Load-List })
+$form.Add_Shown({ Load-List })
+$form.Add_FormClosing({ param($s, $e)
+    if ($script:Proc -and -not $script:Proc.HasExited) {
+        [void][System.Windows.Forms.MessageBox]::Show('Apps are still being removed. Please wait until it finishes.', 'Vishwa Rekha')
+        $e.Cancel = $true
+    }
+})
 [void]$form.ShowDialog()

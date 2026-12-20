@@ -37,18 +37,7 @@ function Write-Log([string]$Message) {
     } catch { }
 }
 
-function Read-Json([string]$Path, $Default) {
-    if (Test-Path $Path) {
-        try { return (Get-Content $Path -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { }
-    }
-    return $Default
-}
-
-function Write-Json([string]$Path, $Object) {
-    $tmp = "$Path.tmp"
-    ConvertTo-Json -InputObject $Object -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
-    Move-Item -Path $tmp -Destination $Path -Force
-}
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Common.ps1')
 
 function Get-Prop($Object, [string]$Name, $Default) {
     if ($null -ne $Object -and $Object.PSObject.Properties.Name -contains $Name -and $null -ne $Object.$Name) {
@@ -96,7 +85,7 @@ $State = @{
     UpdateError       = [string](Get-Prop $stRaw 'UpdateError' '')
 }
 
-$events = @(Read-Json $EventsFile @())
+$events = Read-JsonList $EventsFile
 $newEvents = New-Object System.Collections.ArrayList
 function Add-Event([string]$Level, [string]$Title, [string]$Text) {
     $State.LastEventId++
@@ -384,7 +373,7 @@ if (-not (Test-Path $ReqDir)) {
 }
 $reqInstall = $InstallUpdate -or (Test-Path (Join-Path $ReqDir 'install-update'))
 $reqCheck   = Test-Path (Join-Path $ReqDir 'check-update')
-Remove-Item (Join-Path $ReqDir '*') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $ReqDir 'install-update'), (Join-Path $ReqDir 'check-update') -Force -ErrorAction SilentlyContinue
 
 $versionFile = Join-Path $AppDir 'version.txt'
 $CurrentVersion = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { '0.0.0' }

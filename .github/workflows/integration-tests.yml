@@ -1,0 +1,37 @@
+# Integration tests: run Vishwa Rekha for real on a Windows machine with
+# Windows PowerShell 5.1 (the version every Windows PC has).
+# Runs on every pull request and every push to main.
+name: Integration tests
+run-name: "Integration tests for ${{ github.event_name == 'pull_request' && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title) || format('{0} ({1})', github.ref_name, github.event_name) }}"
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  unit:
+    name: JSON helpers and removal advice rules
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .\tests\Unit.Tests.ps1
+
+  cleanup:
+    name: Bulk uninstall of test apps (Clean up apps)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .\tests\Cleanup.Tests.ps1
+
+  lifecycle:
+    name: Install, first check, update request, tray, uninstall
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .\tests\Lifecycle.Tests.ps1

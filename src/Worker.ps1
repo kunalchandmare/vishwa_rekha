@@ -1,5 +1,5 @@
 <#
-  PC Guardian - background worker (runs as SYSTEM from a scheduled task).
+  Vishwa Rekha - background worker (runs as SYSTEM from a scheduled task).
 
   What it does on every run:
     * Keeps Microsoft Defender fully switched on (real-time, cloud, behaviour,
@@ -9,12 +9,12 @@
     * Keeps the firewall and SmartScreen on.
     * Runs a quick scan daily and a low-priority full scan weekly.
     * Checks Windows Update and Dell Command | Update for pending updates.
-    * Writes status.json / events.json to %ProgramData%\PCGuardian for the tray app.
+    * Writes status.json / events.json to %ProgramData%\VishwaRekha for the tray app.
 #>
 param([switch]$Force)
 
 $ErrorActionPreference = 'Continue'
-$DataDir    = Join-Path $env:ProgramData 'PCGuardian'
+$DataDir    = Join-Path $env:ProgramData 'VishwaRekha'
 $StatusFile = Join-Path $DataDir 'status.json'
 $EventsFile = Join-Path $DataDir 'events.json'
 $StateFile  = Join-Path $DataDir 'state.json'
@@ -23,7 +23,7 @@ $LogFile    = Join-Path $DataDir 'worker.log'
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
 # Only one worker at a time
-$mutex = New-Object System.Threading.Mutex($false, 'Global\PCGuardianWorker')
+$mutex = New-Object System.Threading.Mutex($false, 'Global\VishwaRekhaWorker')
 if (-not $mutex.WaitOne(0)) { exit 0 }
 
 function Write-Log([string]$Message) {
@@ -66,7 +66,12 @@ $Config = @{
     DellCheckEveryHours      = [int](Get-Prop $cfgRaw 'DellCheckEveryHours' 12)
     DellAutoInstall          = [bool](Get-Prop $cfgRaw 'DellAutoInstall' $false)
     WindowsUpdateCheckHours  = [int](Get-Prop $cfgRaw 'WindowsUpdateCheckHours' 12)
+    AutoUpdate               = [bool](Get-Prop $cfgRaw 'AutoUpdate' $true)
+    UpdateCheckHours         = [int](Get-Prop $cfgRaw 'UpdateCheckHours' 24)
+    UpdateRepo               = [string](Get-Prop $cfgRaw 'UpdateRepo' 'kunalchandmare/vishwa_rekha')
+    UpdateToken              = [string](Get-Prop $cfgRaw 'UpdateToken' '')
 }
+$AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 $stRaw = Read-Json $StateFile $null
 $State = @{
@@ -82,6 +87,7 @@ $State = @{
     WUPending         = [int](Get-Prop $stRaw 'WUPending' 0)
     WUStatus          = [string](Get-Prop $stRaw 'WUStatus' 'Not checked yet')
     LastDellSignature = [string](Get-Prop $stRaw 'LastDellSignature' '')
+    LastAppUpdateCheck = [string](Get-Prop $stRaw 'LastAppUpdateCheck' '2000-01-01T00:00:00')
 }
 
 $events = @(Read-Json $EventsFile @())
@@ -196,7 +202,7 @@ if ($defenderUsable) {
         Add-Check 'Real-time virus & malware protection' 'OK' 'On'
     } else {
         Add-Check 'Real-time virus & malware protection' 'Bad' 'Off and could not be turned back on'
-        Add-Event 'Bad' 'Real-time protection is OFF' 'PC Guardian could not switch it back on. Open Windows Security to check.'
+        Add-Event 'Bad' 'Real-time protection is OFF' 'Vishwa Rekha could not switch it back on. Open Windows Security to check.'
     }
     if ($mp.BehaviorMonitorEnabled) { Add-Check 'Behaviour monitoring' 'OK' 'On' } else { Add-Check 'Behaviour monitoring' 'Warn' 'Off' }
 
@@ -337,6 +343,61 @@ if (-not $dcu) {
 $dellResult = if ($State.DellOk) { 'OK' } else { 'Warn' }
 Add-Check 'Dell drivers' $dellResult $State.DellStatus
 
+# ---------------------------------------------------------------- 7. App self-update
+# Installs the newest GitHub release of Vishwa Rekha. A release must contain
+# VishwaRekha-<version>.zip and VishwaRekha-<version>.zip.sha256 (built by the Release workflow).
+function Update-App {
+    $versionFile = Join-Path $AppDir 'version.txt'
+    $current = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { '0.0.0' }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $headers = @{ 'User-Agent' = 'VishwaRekha-Updater'; 'Accept' = 'application/vnd.github+json' }
+    if ($Config.UpdateToken) { $headers.Authorization = "Bearer $($Config.UpdateToken)" }
+
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($Config.UpdateRepo)/releases/latest" -Headers $headers -UseBasicParsing -TimeoutSec 30
+    $latest = ($rel.tag_name -replace '^v', '').Trim()
+    if (-not $latest -or ([version]$latest -le [version]$current)) { return }
+
+    $zipAsset = $rel.assets | Where-Object { $_.name -eq "VishwaRekha-$latest.zip" } | Select-Object -First 1
+    $shaAsset = $rel.assets | Where-Object { $_.name -eq "VishwaRekha-$latest.zip.sha256" } | Select-Object -First 1
+    if (-not $zipAsset -or -not $shaAsset) { Write-Log "Release $latest has no package, skipping"; return }
+
+    $tmp = Join-Path $env:TEMP "VishwaRekha-update-$latest"
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory $tmp -Force | Out-Null
+    $dl = $headers.Clone(); $dl.Accept = 'application/octet-stream'
+    $zip = Join-Path $tmp 'package.zip'
+    Invoke-WebRequest -Uri $zipAsset.url -Headers $dl -OutFile $zip -UseBasicParsing -TimeoutSec 300
+    $expected = ((Invoke-WebRequest -Uri $shaAsset.url -Headers $dl -UseBasicParsing -TimeoutSec 30).Content |
+                 ForEach-Object { if ($_ -is [byte[]]) { [Text.Encoding]::ASCII.GetString($_) } else { $_ } }).Trim().Split(' ')[0]
+    $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+    if ($actual -ne $expected) { throw "Checksum mismatch for $latest (expected $expected, got $actual)" }
+
+    $out = Join-Path $tmp 'x'
+    Expand-Archive -Path $zip -DestinationPath $out -Force
+    $new = Get-ChildItem $out -Recurse -Filter 'Worker.ps1' | Select-Object -First 1
+    if (-not $new) { throw "Package $latest does not contain Worker.ps1" }
+    $pkgDir = $new.DirectoryName
+    $pkgVersion = (Get-Content (Join-Path $pkgDir 'version.txt') -Raw -ErrorAction Stop).Trim()
+    if ($pkgVersion -ne $latest) { throw "Package says $pkgVersion, release says $latest" }
+
+    # Backup, then copy. config.json lives in ProgramData and is never touched.
+    $backup = Join-Path $DataDir 'previous-version'
+    Remove-Item $backup -Recurse -Force -ErrorAction SilentlyContinue
+    Copy-Item $AppDir $backup -Recurse -Force
+    Get-ChildItem $pkgDir -File | Where-Object { $_.Name -notin 'config.json', 'Install.cmd', 'Uninstall.cmd' } |
+        ForEach-Object { Copy-Item $_.FullName $AppDir -Force }
+    Get-ChildItem $AppDir | Unblock-File
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Add-Event 'Info' "Vishwa Rekha updated to $latest" "Updated from $current. New features are active now."
+}
+
+if ($Config.AutoUpdate -and ($Force -or (Hours-Since $State.LastAppUpdateCheck) -ge $Config.UpdateCheckHours)) {
+    try {
+        Update-App
+        $State.LastAppUpdateCheck = (Get-Date).ToString('s')
+    } catch { Write-Log "App update failed: $($_.Exception.Message)" }
+}
+
 # ---------------------------------------------------------------- write status first
 function Save-All {
     $overall = 'Protected'
@@ -357,7 +418,7 @@ function Save-All {
 }
 Save-All
 
-# ---------------------------------------------------------------- 7. Scans (slow, run last)
+# ---------------------------------------------------------------- 8. Scans (slow, run last)
 if ($defenderUsable) {
     try {
         if ((Hours-Since $State.LastFullScan) -ge ($Config.FullScanEveryDays * 24)) {

@@ -1,0 +1,34 @@
+# Release: packages src/ and publishes a GitHub release that installed copies
+# of Vishwa Rekha download automatically. Runs when a tag like v1.2.0 is pushed.
+name: Release
+run-name: "Release ${{ github.ref_name }}"
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Package and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches src/version.txt
+        run: |
+          v="$(tr -d '\r\n' < src/version.txt)"
+          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "::error::Tag ${GITHUB_REF_NAME} but version.txt says $v"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Build package and checksum
+        run: |
+          mkdir -p dist/VishwaRekha
+          cp src/* dist/VishwaRekha/
+          cp README.md dist/VishwaRekha/
+          (cd dist && zip -r "VishwaRekha-$VERSION.zip" VishwaRekha)
+          (cd dist && sha256sum "VishwaRekha-$VERSION.zip" | awk '{print toupper($1)}' > "VishwaRekha-$VERSION.zip.sha256")
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 --title "Vishwa Rekha $VERSION" --generate-notes

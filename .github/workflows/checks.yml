@@ -1,0 +1,46 @@
+# Checks: fast static checks of the PowerShell scripts.
+# Runs on every pull request and every push to main.
+name: Checks
+run-name: "Checks for ${{ github.event_name == 'pull_request' && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title) || format('{0} ({1})', github.ref_name, github.event_name) }}"
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  parse:
+    name: Parse PowerShell scripts (syntax errors)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse every .ps1 with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem src -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs) | Out-Null
+            foreach ($e in $errs) { Write-Host "::error file=src/$($_.Name),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
+          }
+          if ($bad) { exit 1 }
+
+  analyze:
+    name: Lint PowerShell (PSScriptAnalyzer errors)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $r = Invoke-ScriptAnalyzer -Path src -Severity Error
+          $r | ForEach-Object { Write-Host "::error file=src/$($_.ScriptName),line=$($_.Line)::$($_.RuleName): $($_.Message)" }
+          if ($r) { exit 1 }
+
+  version:
+    name: Check version.txt is a valid version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <(tr -d '\r\n' < src/version.txt) || { echo "::error file=src/version.txt::not x.y.z"; exit 1; }

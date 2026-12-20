@@ -2,3 +2,6 @@
 *.cmd text eol=crlf
 *.vbs text eol=crlf
 *.json text eol=crlf
+*.ico binary
+*.png binary
+*.txt text eol=crlf

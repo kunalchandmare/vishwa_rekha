@@ -1,4 +1,9 @@
-# Vishwa Rekha – PC Guardian
+<p align="center"><img src="assets/logo.png" alt="Vishwa Rekha logo" width="640"></p>
+
+# Vishwa Rekha (विश्व रेखा)
+
+*Vishwa Rekha* is the protective line drawn around your PC, like the Lakshman Rekha that nothing harmful may cross.
+The logo shows that line as a saffron circle around the world (विश्व), inside a shield, marked with **व**.
 
 A small, self-maintaining protection app for Windows 10/11. It sits in the system tray as a shield,
 keeps every layer of Windows' built-in protection switched on and up to date, and only speaks up
@@ -6,12 +11,12 @@ when something needs you: a blocked threat, protection that was turned off, or n
 
 ## What protects you
 
-PC Guardian does not ship its own virus scanner. It drives **Microsoft Defender**, the engine
+Vishwa Rekha does not ship its own virus scanner. It drives **Microsoft Defender**, the engine
 already in Windows, which is updated by Microsoft several times a day and uses cloud protection to
 block brand-new threats within seconds. Writing a separate engine would be heavier and much weaker.
-PC Guardian's job is to make sure Defender is always fully on, fully updated and actually used.
+Vishwa Rekha's job is to make sure Defender is always fully on, fully updated and actually used.
 
-| Area | What PC Guardian does |
+| Area | What Vishwa Rekha does |
 |---|---|
 | Virus & malware | Forces real-time, behaviour, script, archive, e-mail and USB scanning on; repairs them if turned off |
 | New threats | Updates threat definitions whenever they are older than 4 hours; turns on cloud protection at High with automatic sample submission |
@@ -36,16 +41,34 @@ PC Guardian's job is to make sure Defender is always fully on, fully updated and
 4. Turn on **Tamper Protection** in Windows Security → Virus & threat protection → Manage settings.
    With it on, no malware can switch Defender off.
 
-A shield appears in the tray. Left-click it for the overview; right-click for *Check & update now*,
+The व shield appears in the tray. Left-click it for the overview; right-click for *Check & update now*,
 Windows Security, Dell updates and the log folder.
 
-Tray icon: shield = protected, yellow warning = something needs attention, red = at risk.
+Tray icon: plain shield = protected, yellow dot = something needs attention, red dot = at risk.
+
+**Every check in the overview is clickable.** Click it and Vishwa Rekha fixes it:
+
+| Check | What a click does |
+|---|---|
+| Protection settings, definitions, firewall, SmartScreen | Repairs them and updates threat definitions immediately |
+| Tamper protection | Opens the exact Windows Security page to switch it on |
+| Threats | Opens Defender's protection history |
+| Windows Update | Opens Windows Update and starts checking/installing |
+| User Account Control | Opens the UAC settings |
+| Dell drivers | Installs Dell Command \| Update if missing, otherwise installs the available Dell updates (no forced restart) |
+
+## Updates to the app itself
+
+Vishwa Rekha updates itself. Once a day the background task checks this repository's latest
+GitHub release, downloads it, verifies its SHA-256 checksum and installs it; the tray restarts on the new
+version and tells you. To ship a new version, see [.github/README.md](.github/README.md).
+Set `"AutoUpdate": false` in the config to turn this off.
 
 Uninstall with **Uninstall.cmd**. Defender settings that were switched on are left on.
 
 ## Settings
 
-Edit `C:\ProgramData\PCGuardian\config.json` as administrator:
+Edit `C:\ProgramData\VishwaRekha\config.json` as administrator:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -57,6 +80,9 @@ Edit `C:\ProgramData\PCGuardian\config.json` as administrator:
 | `DellCheckEveryHours` | `12` | |
 | `DellAutoInstall` | `false` | `true` installs Dell updates automatically (never reboots on its own) |
 | `WindowsUpdateCheckHours` | `12` | |
+| `AutoUpdate` | `true` | Install new Vishwa Rekha releases automatically |
+| `UpdateCheckHours` | `24` | |
+| `UpdateRepo` | `kunalchandmare/vishwa_rekha` | Where releases come from (the repository must be public) |
 
 ## Files
 
@@ -65,13 +91,13 @@ Edit `C:\ProgramData\PCGuardian\config.json` as administrator:
 | `Worker.ps1` | SYSTEM, scheduled | All checks, repairs, updates and scans; writes `status.json` and `events.json` |
 | `Tray.ps1` | Signed-in user | Tray icon, notifications, overview window |
 | `Launch-Tray.vbs` | Signed-in user | Starts the tray without a console window |
-| `Install.ps1` / `Install.cmd` | Admin | Copies to `C:\Program Files\PCGuardian`, creates the scheduled tasks |
+| `Install.ps1` / `Install.cmd` | Admin | Copies to `C:\Program Files\VishwaRekha`, creates the scheduled tasks |
 | `Uninstall.ps1` / `Uninstall.cmd` | Admin | Removes everything |
 
-Logs: `C:\ProgramData\PCGuardian\worker.log`.
+Logs: `C:\ProgramData\VishwaRekha\worker.log`.
 
 ## Limits
 
-* If another antivirus is installed, Defender goes into passive mode and PC Guardian reports it.
+* If another antivirus is installed, Defender goes into passive mode and Vishwa Rekha reports it.
 * Dell notifications need Dell Command \| Update (free from Dell). SupportAssist on its own has no command line.
-* The app itself does not self-update yet; protection content (definitions, cloud intelligence) does.
+* Updates are verified by checksum, not by a code signature. Signing the scripts is a good next step.

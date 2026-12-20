@@ -6,5 +6,9 @@
   "FullScanEveryDays": 7,
   "DellCheckEveryHours": 12,
   "DellAutoInstall": false,
-  "WindowsUpdateCheckHours": 12
+  "WindowsUpdateCheckHours": 12,
+  "AutoUpdate": true,
+  "UpdateCheckHours": 24,
+  "UpdateRepo": "kunalchandmare/vishwa_rekha",
+  "UpdateToken": ""
 }

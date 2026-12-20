@@ -14,6 +14,8 @@
 param([switch]$Force)
 
 $ErrorActionPreference = 'Continue'
+# Stay out of the way: everything this run starts (scans, Dell scan) inherits low priority.
+try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal' } catch { }
 $DataDir    = Join-Path $env:ProgramData 'VishwaRekha'
 $StatusFile = Join-Path $DataDir 'status.json'
 $EventsFile = Join-Path $DataDir 'events.json'
@@ -44,7 +46,7 @@ function Read-Json([string]$Path, $Default) {
 
 function Write-Json([string]$Path, $Object) {
     $tmp = "$Path.tmp"
-    $Object | ConvertTo-Json -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
+    ConvertTo-Json -InputObject $Object -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
     Move-Item -Path $tmp -Destination $Path -Force
 }
 
@@ -78,7 +80,7 @@ $State = @{
     LastEventId       = [int](Get-Prop $stRaw 'LastEventId' 0)
     LastThreatCheck   = [string](Get-Prop $stRaw 'LastThreatCheck' ((Get-Date).AddDays(-1).ToString('o')))
     LastQuickScan     = [string](Get-Prop $stRaw 'LastQuickScan' '2000-01-01T00:00:00')
-    LastFullScan      = [string](Get-Prop $stRaw 'LastFullScan' '2000-01-01T00:00:00')
+    LastFullScan      = [string](Get-Prop $stRaw 'LastFullScan' ((Get-Date).ToString('s')))   # first full scan after a week, not right after install
     LastDellCheck     = [string](Get-Prop $stRaw 'LastDellCheck' '2000-01-01T00:00:00')
     LastWUCheck       = [string](Get-Prop $stRaw 'LastWUCheck' '2000-01-01T00:00:00')
     DellUpdates       = @(Get-Prop $stRaw 'DellUpdates' @())
@@ -111,6 +113,22 @@ function Hours-Since([string]$Iso) {
 }
 
 Write-Log "Worker started (Force=$Force)"
+# Never die half-way: log the error and carry on with the next step.
+trap { Write-Log "ERROR line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"; continue }
+
+# Show progress in the tray while slow steps run.
+function Save-Progress([string]$Step, [string[]]$Pending) {
+    $list = @($Checks) + @($Pending | ForEach-Object { [pscustomobject]@{ Name = $_; Result = 'Pending'; Detail = 'Checking...' } })
+    $prev = Read-Json $StatusFile $null
+    Write-Json $StatusFile ([pscustomobject]@{
+        Overall = 'Checking'; Step = $Step
+        LastRun = if ($prev) { $prev.LastRun } else { (Get-Date).ToString('s') }
+        Checks = $list; DellUpdates = @($State.DellUpdates)
+        LastQuickScan = $State.LastQuickScan; LastFullScan = $State.LastFullScan
+    })
+}
+$allSteps = 'Antivirus & threat definitions', 'Firewall', 'SmartScreen (unsafe downloads)', 'User Account Control', 'Windows Update', 'Dell drivers'
+Save-Progress 'antivirus and threat definitions' $allSteps
 
 # ---------------------------------------------------------------- 1. Defender
 $defenderUsable = $false
@@ -247,6 +265,7 @@ if ($defenderUsable) {
 }
 
 # ---------------------------------------------------------------- 2. Firewall
+Save-Progress 'firewall and browser protection' $allSteps[1..5]
 try {
     $off = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { -not $_.Enabled })
     if ($off.Count -gt 0) {
@@ -273,12 +292,18 @@ $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Polici
 if ($lua -eq 1) { Add-Check 'User Account Control' 'OK' 'On' } else { Add-Check 'User Account Control' 'Bad' 'Off. Apps can change your PC without asking' }
 
 # ---------------------------------------------------------------- 5. Windows Update
+Save-Progress 'Windows Update' $allSteps[4..5]
 if ($Force -or (Hours-Since $State.LastWUCheck) -ge $Config.WindowsUpdateCheckHours) {
     try {
-        $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
-        $res = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0")
-        $count = $res.Updates.Count
-        $security = @($res.Updates | Where-Object { $_.MsrcSeverity }).Count
+        # The Windows Update search can hang on some PCs, so it runs in a job with a 5 minute limit.
+        $job = Start-Job -ScriptBlock {
+            $r = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0 and Type='Software' and IsHidden=0")
+            [pscustomobject]@{ Count = $r.Updates.Count; Security = @($r.Updates | Where-Object { $_.MsrcSeverity }).Count }
+        }
+        if (-not (Wait-Job $job -Timeout 300)) { Stop-Job $job; Remove-Job $job -Force; throw 'Windows Update did not answer within 5 minutes' }
+        $wu = Receive-Job $job -ErrorAction Stop; Remove-Job $job -Force
+        if (-not $wu) { throw 'Windows Update search returned nothing' }
+        $count = [int]$wu.Count; $security = [int]$wu.Security
         if ($count -gt $State.WUPending -and $security -gt 0) {
             Add-Event 'Warn' "$security security update(s) for Windows" 'Open Settings > Windows Update to install them.'
         }
@@ -290,6 +315,7 @@ if ($Force -or (Hours-Since $State.LastWUCheck) -ge $Config.WindowsUpdateCheckHo
 if ($State.WUPending -eq 0) { Add-Check 'Windows Update' 'OK' $State.WUStatus } else { Add-Check 'Windows Update' 'Warn' $State.WUStatus }
 
 # ---------------------------------------------------------------- 6. Dell drivers
+Save-Progress 'Dell drivers' $allSteps[5]
 $dcu = @("$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe") |
        Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $dcu) {
@@ -408,6 +434,7 @@ function Save-All {
     if ($Checks | Where-Object { $_.Result -eq 'Bad' })  { $overall = 'At risk' }
     Write-Json $StatusFile ([pscustomobject]@{
         Overall      = $overall
+        Step         = $null
         LastRun      = (Get-Date).ToString('s')
         Checks       = @($Checks)
         DellUpdates  = @($State.DellUpdates)

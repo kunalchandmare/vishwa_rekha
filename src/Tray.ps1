@@ -37,6 +37,7 @@ $icons = @{
     'Attention' = Load-Icon 'vishwa-rekha-warn.ico' ([System.Drawing.SystemIcons]::Warning)
     'At risk'   = Load-Icon 'vishwa-rekha-risk.ico' ([System.Drawing.SystemIcons]::Error)
 }
+$icons['Checking'] = $icons['Protected']
 $VersionFile = Join-Path $AppDir 'version.txt'
 function Get-AppVersion { if (Test-Path $VersionFile) { (Get-Content $VersionFile -Raw).Trim() } else { '0.0.0' } }
 $script:Version = Get-AppVersion
@@ -130,82 +131,106 @@ function Get-FixLabel($Check) {
 }
 
 # ------------------------------------------------------------ overview window
-function Show-Overview {
-    $status = Read-Json $StatusFile
-    $events = @(Read-Json $EventsFile)
+# One window only. It is built when first opened, refreshed while open, and
+# disposed when closed, so it costs nothing while hidden.
+$script:Ov = $null
 
+function Show-Overview {
+    if ($script:Ov -and -not $script:Ov.Form.IsDisposed) {
+        $script:Ov.Form.WindowState = 'Normal'; $script:Ov.Form.Activate(); Update-Overview; return
+    }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = "Vishwa Rekha $script:Version"
     $f.Size = New-Object System.Drawing.Size(520, 520)
-    $f.StartPosition = 'CenterScreen'
-    $f.FormBorderStyle = 'FixedDialog'
-    $f.MaximizeBox = $false
-    $f.Icon = $tray.Icon
-    $f.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $f.StartPosition = 'CenterScreen'; $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false
+    $f.Icon = $icons['Protected']; $f.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
     $head = New-Object System.Windows.Forms.Label
     $head.Location = '12,10'; $head.Size = '480,30'
     $head.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
-    if ($status) {
-        $head.Text = "Status: $($status.Overall)"
-        $head.ForeColor = switch ($status.Overall) { 'Protected' { 'ForestGreen' } 'Attention' { 'DarkOrange' } default { 'Firebrick' } }
-    } else { $head.Text = 'Status: first check running...' }
-    $f.Controls.Add($head)
-
     $sub = New-Object System.Windows.Forms.Label
     $sub.Location = '14,42'; $sub.Size = '480,18'; $sub.ForeColor = 'DimGray'
-    if ($status) { $sub.Text = "Last check $($status.LastRun.Replace('T',' '))   |   Last scan $($status.LastQuickScan.Replace('T',' '))" }
-    $f.Controls.Add($sub)
 
     $lv = New-Object System.Windows.Forms.ListView
-    $lv.Location = '12,64'; $lv.Size = '480,230'; $lv.View = 'Details'; $lv.FullRowSelect = $true
-    $lv.HeaderStyle = 'None'
+    $lv.Location = '12,64'; $lv.Size = '480,230'; $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HeaderStyle = 'None'
     [void]$lv.Columns.Add('', 20); [void]$lv.Columns.Add('Check', 185); [void]$lv.Columns.Add('Detail', 185); [void]$lv.Columns.Add('Action', 85)
-    if ($status) {
-        foreach ($c in $status.Checks) {
-            $mark = switch ($c.Result) { 'OK' { [char]0x2714 } 'Warn' { '!' } default { [char]0x2716 } }
-            $item = New-Object System.Windows.Forms.ListViewItem([string]$mark)
-            [void]$item.SubItems.Add($c.Name); [void]$item.SubItems.Add($c.Detail)
-            $act = $item.SubItems.Add((Get-FixLabel $c)); $act.ForeColor = 'RoyalBlue'
-            $item.UseItemStyleForSubItems = $false
-            $item.SubItems[1].ForeColor = $item.ForeColor; $item.SubItems[2].ForeColor = 'Black'
-            $item.Tag = $c
-            $item.ForeColor = switch ($c.Result) { 'OK' { 'ForestGreen' } 'Warn' { 'DarkOrange' } default { 'Firebrick' } }
-            $item.ToolTipText = "$($c.Detail)`nClick to $((Get-FixLabel $c).ToLower())"
-            [void]$lv.Items.Add($item)
-        }
-    }
-    $lv.ShowItemToolTips = $true
-    $lv.Activation = 'OneClick'
-    $lv.HotTracking = $false
-    $lv.Cursor = [System.Windows.Forms.Cursors]::Hand
-    $lv.Add_ItemActivate({ $sel = $this.SelectedItems; if ($sel.Count) { $c = $sel[0].Tag; $f.Close(); Invoke-Fix $c } })
-    $f.Controls.Add($lv)
+    $lv.ShowItemToolTips = $true; $lv.Activation = 'OneClick'; $lv.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $lv.Add_ItemActivate({ $sel = $this.SelectedItems; if ($sel.Count -and $sel[0].Tag) { Invoke-Fix $sel[0].Tag; Update-Overview } })
 
     $evLabel = New-Object System.Windows.Forms.Label
     $evLabel.Location = '12,300'; $evLabel.Size = '480,18'; $evLabel.Text = 'Click any check to fix or open it.   Recent activity:'
-    $f.Controls.Add($evLabel)
-
     $box = New-Object System.Windows.Forms.TextBox
     $box.Location = '12,320'; $box.Size = '480,110'; $box.Multiline = $true; $box.ReadOnly = $true; $box.ScrollBars = 'Vertical'
-    $lines = @($events | Sort-Object Id -Descending | Select-Object -First 15 | ForEach-Object { "$($_.Time.Replace('T',' '))  $($_.Title)" })
-    $box.Text = if ($lines.Count) { $lines -join "`r`n" } else { 'Nothing yet. All quiet.' }
-    $f.Controls.Add($box)
 
-    $mk = {
-        param($text, $x, $action)
+    $f.Controls.AddRange(@($head, $sub, $lv, $evLabel, $box))
+    $buttons = @(
+        @('Check now',     { Start-Check; Update-Overview }),
+        @('Clean up apps', { Open-Cleanup }),
+        @('Dell updates',  { Open-Dell }),
+        @('Close',         { $script:Ov.Form.Close() })
+    )
+    $x = 12
+    foreach ($bd in $buttons) {
         $b = New-Object System.Windows.Forms.Button
-        $b.Text = $text; $b.Location = "$x,442"; $b.Size = '115,28'
-        $b.Add_Click($action)
-        $f.Controls.Add($b)
+        $b.Text = $bd[0]; $b.Location = "$x,442"; $b.Size = '115,28'; $b.Add_Click($bd[1])
+        $f.Controls.Add($b); $x += 121
     }
-    & $mk 'Check now' 12 { Start-Check; $f.Close() }
-    & $mk 'Clean up apps' 133 { Open-Cleanup; $f.Close() }
-    & $mk 'Dell updates' 254 { Open-Dell }
-    & $mk 'Close' 377 { $f.Close() }
+    $f.Add_FormClosed({
+        $script:Ov.Form.Dispose(); $script:Ov = $null
+        $timer.Interval = 30000
+        Reduce-Memory
+    })
+    $script:Ov = [pscustomobject]@{ Form = $f; Head = $head; Sub = $sub; List = $lv; Box = $box; Stamp = '' }
+    Update-Overview
+    $timer.Interval = 5000          # refresh quickly only while the window is open
+    $f.Show(); $f.Activate()
+}
 
-    [void]$f.ShowDialog()
-    $f.Dispose()
+function Update-Overview {
+    $o = $script:Ov
+    if (-not $o -or $o.Form.IsDisposed) { return }
+    $status = Read-Json $StatusFile
+    $stamp = if ($status) { "$($status.LastRun)|$($status.Step)|$($status.Checks.Count)" } else { 'none' }
+    $evStamp = if (Test-Path $EventsFile) { (Get-Item $EventsFile).LastWriteTimeUtc.Ticks } else { 0 }
+    if ("$stamp|$evStamp" -eq $o.Stamp) { return }      # nothing changed: do no work
+    $o.Stamp = "$stamp|$evStamp"
+
+    if ($status) {
+        $o.Head.Text = "Status: $($status.Overall)"
+        $o.Head.ForeColor = switch ($status.Overall) { 'Protected' { 'ForestGreen' } 'Attention' { 'DarkOrange' } 'Checking' { 'RoyalBlue' } default { 'Firebrick' } }
+        $o.Sub.Text = if ($status.Step) { "Checking now: $($status.Step)..." } else { "Last check $($status.LastRun.Replace('T',' '))   |   Last scan $([string]$status.LastQuickScan -replace 'T',' ' -replace '^2000.*','not yet')" }
+    } else {
+        $o.Head.Text = 'Status: starting first check...'; $o.Head.ForeColor = 'RoyalBlue'
+        $o.Sub.Text = 'Results appear here within a minute.'
+    }
+    $o.List.BeginUpdate(); $o.List.Items.Clear()
+    if ($status) {
+        foreach ($c in $status.Checks) {
+            $mark = switch ($c.Result) { 'OK' { [char]0x2714 } 'Warn' { '!' } 'Pending' { [char]0x2026 } default { [char]0x2716 } }
+            $item = New-Object System.Windows.Forms.ListViewItem([string]$mark)
+            $item.UseItemStyleForSubItems = $false
+            $item.ForeColor = switch ($c.Result) { 'OK' { 'ForestGreen' } 'Warn' { 'DarkOrange' } 'Pending' { 'Gray' } default { 'Firebrick' } }
+            $n = $item.SubItems.Add($c.Name); $n.ForeColor = $item.ForeColor
+            [void]$item.SubItems.Add($c.Detail)
+            if ($c.Result -ne 'Pending') {
+                $act = $item.SubItems.Add((Get-FixLabel $c)); $act.ForeColor = 'RoyalBlue'
+                $item.Tag = $c
+                $item.ToolTipText = "$($c.Detail)`nClick to $((Get-FixLabel $c).ToLower())"
+            }
+            [void]$o.List.Items.Add($item)
+        }
+    }
+    $o.List.EndUpdate()
+    $events = @(Read-Json $EventsFile)
+    $lines = @($events | Where-Object { $_ } | Sort-Object Id -Descending | Select-Object -First 15 | ForEach-Object { "$($_.Time.Replace('T',' '))  $($_.Title)" })
+    $o.Box.Text = if ($lines.Count) { $lines -join "`r`n" } else { 'Nothing yet. All quiet.' }
+}
+
+# Give memory back to Windows after the window closes (keeps the tray at a few MB of working set)
+Add-Type -Namespace VR -Name Mem -MemberDefinition '[DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);'
+function Reduce-Memory {
+    [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers()
+    try { [void][VR.Mem]::EmptyWorkingSet([System.Diagnostics.Process]::GetCurrentProcess().Handle) } catch { }
 }
 
 function Open-Cleanup {
@@ -270,10 +295,11 @@ function Update-Tray {
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 30000
-$timer.Add_Tick({ Update-Tray })
+$timer.Add_Tick({ Update-Tray; Update-Overview })
 $timer.Start()
 Update-Tray
 if (-not (Test-Path $StatusFile)) { Start-Check -Quiet }
+Reduce-Memory
 
 $ctx = New-Object System.Windows.Forms.ApplicationContext
 [System.Windows.Forms.Application]::Run($ctx)

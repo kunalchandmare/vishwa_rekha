@@ -32,6 +32,7 @@ $p = Start-Process powershell.exe -Wait -PassThru -WindowStyle Hidden -ArgumentL
 $lines = @(Get-Content $results)
 $lines | ForEach-Object { Write-Host "    $_" }
 Assert ($p.ExitCode -eq 0) 'Remove-Apps.ps1 finished without error'
+Assert (($lines -match '^DONE').Count -eq 1) 'results end with DONE'
 Assert (@($lines | Where-Object { $_ -match '^START\t' }).Count -eq 3) 'progress shows a START line for every app'
 Assert ($lines -contains "OK`tVR Test App 1`t") 'app 1 (normal uninstaller) reported removed'
 Assert ($lines -contains "OK`tVR Test App 2`t") 'app 2 (quiet uninstaller) reported removed'

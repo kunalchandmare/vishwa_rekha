@@ -21,7 +21,7 @@ Write-Host '== Install'
 Assert (Test-Path "$AppDir\Worker.ps1") 'files copied to Program Files'
 Assert (Test-Path "$AppDir\Common.ps1") 'Common.ps1 installed'
 Assert (Test-Path "$AppDir\AppInventory.ps1") 'AppInventory.ps1 installed'
-foreach ($t in 'Worker', 'WorkerNow', 'Tray') { Assert ([bool](Get-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName $t -ErrorAction SilentlyContinue)) "task $t registered" }
+foreach ($t in 'Worker', 'WorkerNow', 'Tray', 'CleanupNow', 'StopNow') { Assert ([bool](Get-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName $t -ErrorAction SilentlyContinue)) "task $t registered" }
 Assert (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VishwaRekha') 'listed in Settings > Apps'
 Assert (Test-Path "$DataDir\requests") 'requests folder created'
 
@@ -49,6 +49,80 @@ Start-Sleep -Seconds 2
 $st2 = Wait-Status $before 20
 Assert ($null -ne $st2) 'on-demand check finished'
 Assert (-not (Test-Path "$DataDir\requests\check-update")) 'request file was consumed'
+
+Write-Host '== Stop check cancels a running check at once'
+& schtasks.exe /Run /TN '\VishwaRekha\WorkerNow' | Out-Null
+$sawStep = $false
+for ($i = 0; $i -lt 60; $i++) { $s = Read-Json "$DataDir\status.json"; if ($s -and $s.Step) { $sawStep = $true; break }; Start-Sleep -Milliseconds 500 }
+Write-Host "    check was running: $sawStep"
+New-Item -ItemType File "$DataDir\requests\stop" -Force | Out-Null
+& schtasks.exe /Run /TN '\VishwaRekha\StopNow' | Out-Null
+Start-Sleep -Seconds 15
+$workers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'VishwaRekha\\Worker\.ps1' })
+Assert ($workers.Count -eq 0) 'no check is running after Stop'
+$s = Read-Json "$DataDir\status.json"
+Assert ($s -and -not $s.Step) 'status is no longer "checking"'
+if ($sawStep) {
+    Assert ([bool]$s.Stopped) 'status says it was stopped'
+    Assert (@($s.Checks | Where-Object { $_.Result -eq 'Skipped' }).Count -gt 0) 'steps that did not run are marked skipped'
+}
+Assert (-not (Test-Path "$DataDir\requests\stop")) 'stop request was cleared'
+# The next check must run normally (a stop must not stick)
+$before = [string]$s.LastRun
+& schtasks.exe /Run /TN '\VishwaRekha\WorkerNow' | Out-Null
+$s2 = Wait-Status $before 20
+Assert ($s2 -and -not $s2.Stopped -and -not ($s2.Checks | Where-Object { $_.Result -in 'Skipped', 'Pending' })) 'a new check after Stop completes fully'
+
+Write-Host '== Clean up apps through the background task (no admin prompt)'
+$uninst = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+$fake = Join-Path $env:ProgramData 'vr-fake'; New-Item -ItemType Directory $fake -Force | Out-Null
+$defs = @(
+    @{ Key = 'VRLife1'; Name = 'VR Life App 1'; Uninst = 'cmd' },
+    @{ Key = 'VRLife2'; Name = 'VR Life App 2'; Uninst = 'quiet' },
+    @{ Key = 'VRLife3'; Name = 'VR Life App 3'; Uninst = 'exe' },
+    @{ Key = 'VRLife4'; Name = 'Intel Graphics Driver VR Test'; Uninst = 'cmd' }
+)
+foreach ($d in $defs) {
+    $cmd = Join-Path $fake "$($d.Key).cmd"
+    "@echo off`r`nreg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($d.Key)`" /f >nul`r`n" | Set-Content $cmd -Encoding ascii
+    New-Item "$uninst\$($d.Key)" -Force | Out-Null
+    Set-ItemProperty "$uninst\$($d.Key)" -Name DisplayName -Value $d.Name
+    switch ($d.Uninst) {
+        'cmd'   { Set-ItemProperty "$uninst\$($d.Key)" -Name UninstallString -Value "`"$cmd`"" }
+        'quiet' { Set-ItemProperty "$uninst\$($d.Key)" -Name UninstallString -Value "`"$fake\setup.exe`" /uninstall"
+                  Set-ItemProperty "$uninst\$($d.Key)" -Name QuietUninstallString -Value "`"$cmd`"" }
+        'exe'   { Set-ItemProperty "$uninst\$($d.Key)" -Name UninstallString -Value "`"$fake\setup.exe`" /uninstall" }
+    }
+}
+. "$root\src\AppInventory.ps1"
+$apps = @(Get-InstalledApps | Where-Object { $_.Name -like 'VR Life App*' -or $_.Name -like '*VR Test' } | Sort-Object Name)
+Assert ($apps.Count -eq 4) 'inventory lists the 4 test apps'
+Assert (($apps | Where-Object { $_.Name -like 'Intel*' }).Kind -eq 'Keep') 'the driver-like test app is locked (Keep)'
+$work = Join-Path $DataDir ("requests\cleanup-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $work -Force | Out-Null
+Write-Json "$work\queue.json" $apps          # exactly what the Clean up window writes
+& schtasks.exe /Run /TN '\VishwaRekha\CleanupNow' | Out-Null
+$lines = @()
+for ($i = 0; $i -lt 120; $i++) { $lines = @(Get-Content "$work\results.txt" -ErrorAction SilentlyContinue); if ($lines -match '^DONE') { break }; Start-Sleep -Seconds 3 }
+$lines | ForEach-Object { Write-Host "    $_" }
+Assert (($lines -match '^DONE').Count -eq 1) 'clean-up finished (DONE)'
+Assert ($lines -contains "OK`tVR Life App 1`t") 'silent app 1 removed'
+Assert ($lines -contains "OK`tVR Life App 2`t") 'app 2 removed with its quiet uninstaller'
+Assert (@($lines | Where-Object { $_ -match '^INTERACTIVE\tVR Life App 3\t' }).Count -eq 1) 'app 3 (needs its own window) handed back to the user'
+Assert (@($lines | Where-Object { $_ -match '^FAILED\tIntel Graphics Driver VR Test\t.*needed by Windows' }).Count -eq 1) 'locked app refused even if queued'
+Assert (-not (Test-Path "$uninst\VRLife1") -and -not (Test-Path "$uninst\VRLife2")) 'apps 1 and 2 are really gone'
+Assert ((Test-Path "$uninst\VRLife3") -and (Test-Path "$uninst\VRLife4")) 'apps 3 and 4 are untouched'
+
+Write-Host '== Clean-up Stop'
+$work2 = Join-Path $DataDir ("requests\cleanup-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $work2 -Force | Out-Null
+Write-Json "$work2\queue.json" @($apps | Where-Object { $_.Name -eq 'VR Life App 3' })
+New-Item -ItemType File "$work2\stop" -Force | Out-Null
+& schtasks.exe /Run /TN '\VishwaRekha\CleanupNow' | Out-Null
+$l2 = @()
+for ($i = 0; $i -lt 60; $i++) { $l2 = @(Get-Content "$work2\results.txt" -ErrorAction SilentlyContinue); if ($l2 -match '^DONE') { break }; Start-Sleep -Seconds 2 }
+Assert (($l2 -match '^STOPPED').Count -eq 1 -and -not ($l2 -match '^START')) 'Stop prevents further removals'
+foreach ($d in $defs) { Remove-Item "$uninst\$($d.Key)" -Force -ErrorAction SilentlyContinue }
 
 Write-Host '== Tray starts and keeps running'
 $tray = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\Tray.ps1`"")

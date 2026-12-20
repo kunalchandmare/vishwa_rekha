@@ -1,4 +1,4 @@
-# Release: builds the setup .exe and the update package, and publishes a GitHub
+# Release: runs the full regression tests, then builds the setup .exe and the update package, and publishes a GitHub
 # release. Installed copies of Vishwa Rekha update themselves from it.
 # Runs when src/version.txt changes on main (bump the version to ship an
 # update), or by hand from the Actions tab.
@@ -31,9 +31,15 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           if gh release view "v$v" >/dev/null 2>&1; then echo "skip=1" >> "$GITHUB_OUTPUT"; echo "v$v already released"; else echo "skip=0" >> "$GITHUB_OUTPUT"; fi
 
+  tests:
+    name: Regression tests
+    needs: version
+    if: needs.version.outputs.skip != '1'
+    uses: ./.github/workflows/integration-tests.yml
+
   package:
     name: Build update package (zip + sha256)
-    needs: version
+    needs: [version, tests]
     if: needs.version.outputs.skip != '1'
     runs-on: ubuntu-latest
     env:
@@ -52,7 +58,7 @@ jobs:
 
   setup-exe:
     name: Build setup EXE (Inno Setup)
-    needs: version
+    needs: [version, tests]
     if: needs.version.outputs.skip != '1'
     runs-on: windows-latest
     env:

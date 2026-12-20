@@ -46,6 +46,9 @@ Vishwa Rekha's job is to make sure Defender is always fully on, fully updated an
 The व shield appears in the tray. Left-click it for the overview; right-click for *Check & update now*,
 Windows Security, Dell updates and the log folder.
 
+While a check runs the overview shows *Step 3 of 7* with a progress bar; **Stop check** (button or tray menu)
+cancels it at once, including Windows Update, Dell and Defender scans it started.
+
 Tray icon: plain shield = protected, yellow dot = something needs attention, red dot = at risk.
 
 **Every check in the overview is clickable.** Click it and Vishwa Rekha fixes it:
@@ -70,8 +73,9 @@ Right-click the tray icon → **Clean up apps...** (or the button in the overvie
 * **Keep (grey, locked)**: Windows runtimes, Edge/WebView2, drivers, Intel/Realtek/NVIDIA/AMD software,
   Dell Command | Update and other Dell hardware tools, Defender. These can't be ticked.
 
-Click **Select recommended** or tick apps yourself, then **Uninstall selected**. One admin prompt covers the
-whole batch, a restore point is made first, and silent uninstall is used wherever the app supports it.
+Click **Select recommended** or tick apps yourself, then **Uninstall selected**. Vishwa Rekha's own background task
+removes them (no admin prompt), after making a restore point, with a progress bar ("Removing 2 of 5"). Apps that
+only have their own uninstall window are opened for you one after another at the end. **Stop** halts after the current app.
 Log: `C:\ProgramData\VishwaRekha\cleanup.log`.
 
 ## Updates to the app itself

@@ -63,6 +63,23 @@ function Start-Check([switch]$Quiet) {
     if (-not $Quiet) { $tray.ShowBalloonTip(3000, 'Vishwa Rekha', 'Checking your PC and updating threat definitions...', 'Info') }
 }
 
+function Stop-Check {
+    # Cancels the running check at once (ends the worker and its Windows Update/Dell/Defender scans).
+    try { New-Item -ItemType File -Path (Join-Path $ReqDir 'stop') -Force -ErrorAction Stop | Out-Null } catch { }
+    $null = & schtasks.exe /Run /TN '\VishwaRekha\StopNow' 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        try {
+            Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\Stop-Check.ps1`"")
+        } catch { return }
+    }
+    $script:PendingSince = $null
+    $script:Stopping = Get-Date
+    $tray.ShowBalloonTip(3000, 'Vishwa Rekha', 'Check stopped.', 'Info')
+    if ($script:Ov) { $script:Ov.Stamp = ''; $script:Ov.Sub.Text = 'Stopping...' }
+}
+$script:Stopping = $null
+
 # ------------------------------------------------------------ fix actions
 function Find-Dcu([string]$Exe) {
     @("$env:ProgramFiles\Dell\CommandUpdate\$Exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\$Exe") |
@@ -221,7 +238,7 @@ function Show-Overview {
 
     $f.Controls.AddRange(@($head, $sub, $pb, $lv, $evLabel, $box))
     $buttons = @(
-        @('Check now',     { Start-Check; Update-Overview }),
+        @('Check now',     { if ($script:Ov.Busy) { Stop-Check } else { Start-Check }; Update-Overview }),
         @('Clean up apps', { Open-Cleanup }),
         @('Dell updates',  { Open-Dell }),
         @('Close',         { $script:Ov.Form.Close() })
@@ -238,14 +255,19 @@ function Show-Overview {
         if (-not $script:PendingSince -and $null -eq $script:AwaitUpdate) { $timer.Interval = 30000 }
         Reduce-Memory
     })
-    $script:Ov = [pscustomobject]@{ Form = $f; Head = $head; Sub = $sub; Bar = $pb; Check = $checkBtn; List = $lv; Box = $box; Stamp = '' }
+    $script:Ov = [pscustomobject]@{ Form = $f; Head = $head; Sub = $sub; Bar = $pb; Check = $checkBtn; List = $lv; Box = $box; Stamp = ''; Busy = $false }
     Update-Overview
-    $timer.Interval = 5000          # refresh quickly only while the window is open
+    $timer.Interval = 2000          # refresh quickly only while the window is open
     $f.Show(); $f.Activate()
 }
 
 function Test-Busy($status) {
+    if ($script:Stopping) {
+        if (((Get-Date) - $script:Stopping).TotalSeconds -lt 20 -and -not ($status -and $status.Stopped)) { return $false }
+        $script:Stopping = $null
+    }
     if ($status -and $status.Step) { return $true }
+    if ($script:Ov -and $timer.Interval -gt 2000) { $timer.Interval = 2000 }
     if ($script:PendingSince) {
         $changed = $status -and ([string]$status.LastRun -ne $script:PendingRun)
         if ($changed -or ((Get-Date) - $script:PendingSince).TotalMinutes -gt 3) {
@@ -263,8 +285,12 @@ function Update-Overview {
     if (-not $o -or $o.Form.IsDisposed) { return }
     $status = Read-Json $StatusFile
     $busy = Test-Busy $status
+    $o.Busy = [bool]$busy
     $o.Bar.Visible = [bool]$busy
-    $o.Check.Enabled = -not $busy
+    $o.Check.Text = if ($busy) { 'Stop check' } else { 'Check now' }
+    if ($busy -and $status -and $status.StepNo -and $status.StepCount) {
+        $o.Bar.Style = 'Continuous'; $o.Bar.Maximum = [int]$status.StepCount; $o.Bar.Value = [Math]::Min([int]$status.StepNo - 1, [int]$status.StepCount)
+    } else { $o.Bar.Style = 'Marquee' }
     $stamp = if ($status) { "$($status.LastRun)|$($status.Step)|$(@($status.Checks).Count)|$busy" } else { "none|$busy" }
     $evStamp = if (Test-Path $EventsFile) { (Get-Item $EventsFile).LastWriteTimeUtc.Ticks } else { 0 }
     if ("$stamp|$evStamp" -eq $o.Stamp) { return }      # nothing changed: do no work
@@ -273,7 +299,8 @@ function Update-Overview {
     if ($status) {
         $o.Head.Text = "Status: $($status.Overall)"
         $o.Head.ForeColor = switch ($status.Overall) { 'Protected' { 'ForestGreen' } 'Attention' { 'DarkOrange' } 'Checking' { 'RoyalBlue' } default { 'Firebrick' } }
-        $o.Sub.Text = if ($status.Step) { "Checking now: $($status.Step)..." } elseif ($busy) { 'Starting the check...' } else { "Last check $($status.LastRun.Replace('T',' '))   |   Last scan $([string]$status.LastQuickScan -replace 'T',' ' -replace '^2000.*','not yet')" }
+        $o.Sub.Text = if ($status.Step) { "Step $($status.StepNo) of $($status.StepCount): checking $($status.Step)..." }
+                      elseif ($status.Stopped -and -not $busy) { "Stopped by you at $($status.LastRun.Replace('T',' ')). Click Check now to run it again." } elseif ($busy) { 'Starting the check...' } else { "Last check $($status.LastRun.Replace('T',' '))   |   Last scan $([string]$status.LastQuickScan -replace 'T',' ' -replace '^2000.*','not yet')" }
     } else {
         $o.Head.Text = 'Status: starting first check...'; $o.Head.ForeColor = 'RoyalBlue'
         $o.Sub.Text = 'Results appear here within a minute.'
@@ -281,12 +308,13 @@ function Update-Overview {
     $o.List.BeginUpdate(); $o.List.Items.Clear()
     if ($status) {
         foreach ($c in $status.Checks) {
-            $mark = switch ($c.Result) { 'OK' { [char]0x2714 } 'Warn' { '!' } 'Pending' { [char]0x2026 } default { [char]0x2716 } }
+            $mark = switch ($c.Result) { 'OK' { [char]0x2714 } 'Warn' { '!' } 'Pending' { [char]0x2026 } 'Skipped' { '-' } default { [char]0x2716 } }
             $item = New-Object System.Windows.Forms.ListViewItem([string]$mark)
             $item.UseItemStyleForSubItems = $false
-            $item.ForeColor = switch ($c.Result) { 'OK' { 'ForestGreen' } 'Warn' { 'DarkOrange' } 'Pending' { 'Gray' } default { 'Firebrick' } }
+            $item.ForeColor = switch ($c.Result) { 'OK' { 'ForestGreen' } 'Warn' { 'DarkOrange' } 'Pending' { 'Gray' } 'Skipped' { 'Gray' } default { 'Firebrick' } }
             $n = $item.SubItems.Add($c.Name); $n.ForeColor = $item.ForeColor
             [void]$item.SubItems.Add($c.Detail)
+            if ($c.Result -eq 'Skipped') { $c = [pscustomobject]@{ Name = 'Run check'; Result = 'Warn'; Detail = $c.Detail } }
             if ($c.Result -ne 'Pending') {
                 $act = $item.SubItems.Add((Get-FixLabel $c)); $act.ForeColor = 'RoyalBlue'
                 $item.Tag = $c
@@ -323,6 +351,7 @@ function Open-Dell {
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Overview', $null, { Show-Overview })
 [void]$menu.Items.Add('Check && update now', $null, { Start-Check })
+[void]$menu.Items.Add('Stop check', $null, { Stop-Check })
 [void]$menu.Items.Add('Open Windows Security', $null, { Start-Process 'windowsdefender:' })
 [void]$menu.Items.Add('Open Dell updates', $null, { Open-Dell })
 [void]$menu.Items.Add('Clean up apps...', $null, { Open-Cleanup })

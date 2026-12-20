@@ -15,6 +15,15 @@ if (-not $created) { exit 0 }      # already open
 
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $AppDir 'Common.ps1')
+$UiLog = Join-Path $env:LOCALAPPDATA 'VishwaRekha\cleanup-window.log'
+New-Item -ItemType Directory (Split-Path $UiLog) -Force -ErrorAction SilentlyContinue | Out-Null
+function UiLog($m) { try { Add-Content $UiLog ("{0}  {1}" -f (Get-Date -Format s), $m) } catch { } }
+UiLog 'Window opened'
+[System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')
+[System.Windows.Forms.Application]::add_ThreadException({ param($s, $e)
+    UiLog "ERROR: $($e.Exception)"
+    [void][System.Windows.Forms.MessageBox]::Show("Something went wrong:`n$($e.Exception.Message)`n`nDetails: $UiLog", 'Vishwa Rekha')
+})
 
 # ------------------------------------------------------------ window
 $form = New-Object System.Windows.Forms.Form
@@ -69,7 +78,7 @@ function Set-Progress([string]$Text, [int]$Value = -1, [int]$Max = 0) {
 function Set-Busy([bool]$Busy) {
     $script:Busy = $Busy
     $lv.Enabled = -not $Busy
-    foreach ($c in $bar.Controls) { $c.Enabled = -not $Busy }
+    foreach ($c in $bar.Controls) { if ($c.Text -ne 'Stop') { $c.Enabled = -not $Busy } }
     $form.UseWaitCursor = $Busy
     if (-not $Busy) { Update-Count }
 }
@@ -143,25 +152,34 @@ $btnGo = New-Button 'Uninstall selected (0)' 170 { Start-Removal }
 [void](New-Button 'Open log' 80 { $log = Join-Path $env:ProgramData 'VishwaRekha\cleanup.log'; if (Test-Path $log) { Start-Process notepad.exe $log } })
 
 # ------------------------------------------------------------ removal
-$script:Proc = $null
+# The apps are removed by Vishwa Rekha's own SYSTEM task (\VishwaRekha\CleanupNow),
+# so there is no admin prompt. Progress comes back through results.txt.
+$script:Work = $null
 $script:ResultFile = $null
 $script:Total = 0
+$script:Started = $null
+$script:Proc = $null          # only used by the elevated fallback
+$script:Running = $false
 $watch = New-Object System.Windows.Forms.Timer
-$watch.Interval = 700
+$watch.Interval = 600
 $watch.Add_Tick({
     $lines = @()
     if ($script:ResultFile -and (Test-Path $script:ResultFile)) { $lines = @(Get-Content $script:ResultFile -ErrorAction SilentlyContinue) }
-    $done = @($lines | Where-Object { $_ -match '^(OK|FAILED)\t' }).Count
+    $done = @($lines | Where-Object { $_ -match '^(OK|FAILED|INTERACTIVE)\t' }).Count
     $cur  = $lines | Where-Object { $_ -match '^(START|STEP)\t' } | Select-Object -Last 1
     if ($cur) {
         $parts = $cur -split "`t"
         $txt = if ($parts[0] -eq 'STEP') { $parts[1] } else { "Removing $([Math]::Min($done + 1, $script:Total)) of $($script:Total): $($parts[1])..." }
         Set-Progress $txt $done $script:Total
+    } elseif (((Get-Date) - $script:Started).TotalSeconds -gt 45) {
+        $watch.Stop(); $script:Running = $false
+        UiLog 'Helper did not start within 45 s'
+        Finish-Removal "The clean-up helper did not start. Reinstall Vishwa Rekha (run the setup again), then try again."
+        return
     }
-    if ($script:Proc -and $script:Proc.HasExited) {
-        $watch.Stop(); $script:Proc = $null
-        Finish-Removal
-    }
+    $ended = ($lines -match '^DONE\t').Count -gt 0
+    if ($script:Proc -and $script:Proc.HasExited) { $ended = $true }
+    if ($ended) { $watch.Stop(); $script:Running = $false; Finish-Removal }
 })
 
 function Start-Removal {
@@ -169,56 +187,114 @@ function Start-Removal {
     if (-not $sel.Count) { return }
     $names = ($sel | Select-Object -First 15 | ForEach-Object { " - $($_.Name)" }) -join "`n"
     if ($sel.Count -gt 15) { $names += "`n ... and $($sel.Count - 15) more" }
-    $ok = [System.Windows.Forms.MessageBox]::Show("Uninstall these $($sel.Count) app(s)?`n`n$names`n`nA restore point is created first. A few apps may still show their own uninstall window; finish it to continue.",
+    $ok = [System.Windows.Forms.MessageBox]::Show("Uninstall these $($sel.Count) app(s)?`n`n$names`n`nA restore point is created first.",
           'Vishwa Rekha', 'YesNo', 'Question')
     if ($ok -ne 'Yes') { return }
 
-    # A folder both this window and the elevated helper can use
     $base = Join-Path $env:ProgramData 'VishwaRekha\requests'
-    if (-not (Test-Path $base)) { $base = $env:TEMP }
-    $work = Join-Path $base ("cleanup-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory $work -Force | Out-Null
-    $script:ResultFile = Join-Path $work 'results.txt'
+    $useTask = (Test-Path $base)
+    if (-not $useTask) { $base = $env:TEMP }
+    $script:Work = Join-Path $base ("cleanup-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $script:Work -Force | Out-Null
+    $script:ResultFile = Join-Path $script:Work 'results.txt'
     New-Item -ItemType File $script:ResultFile -Force | Out-Null
-    $queue = Join-Path $work 'queue.json'
-    Write-Json $queue @($sel)
+    Write-Json (Join-Path $script:Work 'queue.json') @($sel)
     $script:Total = $sel.Count
+    $script:Started = Get-Date
+    UiLog "Queued $($sel.Count) app(s) in $($script:Work)"
 
     Set-Busy $true
-    Set-Progress 'Waiting for you to accept the admin prompt...' 0 $script:Total
-    try {
-        $script:Proc = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\Remove-Apps.ps1`"",
-            '-Queue', "`"$queue`"", '-Results', "`"$($script:ResultFile)`"")
-        $watch.Start()
-    } catch {
-        Set-Busy $false
-        Set-Progress 'Cancelled: the admin prompt was declined.' 0 0
+    $btnStop.Enabled = $true
+    Set-Progress 'Starting...' 0 $script:Total
+    $null = & schtasks.exe /Run /TN '\VishwaRekha\CleanupNow' 2>&1
+    if ($useTask -and $LASTEXITCODE -eq 0) { UiLog 'CleanupNow task started' }
+    else {
+        UiLog "CleanupNow task unavailable (code $LASTEXITCODE), asking for admin rights"
+        Set-Progress 'Waiting for you to accept the admin prompt...' 0 $script:Total
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$AppDir\Remove-Apps.ps1`" -Queue `"$($script:Work)\queue.json`" -Results `"$($script:ResultFile)`""
+            $psi.Verb = 'runas'; $psi.UseShellExecute = $true
+            $psi.ErrorDialog = $true; $psi.ErrorDialogParentHandle = $form.Handle    # keeps the prompt in front
+            $script:Proc = [System.Diagnostics.Process]::Start($psi)
+        } catch {
+            UiLog "Admin prompt declined: $($_.Exception.Message)"
+            Set-Busy $false; $btnStop.Enabled = $false
+            Set-Progress 'Cancelled: the admin prompt was declined.' 0 0
+            return
+        }
     }
+    $script:Running = $true
+    $watch.Start()
 }
 
-function Finish-Removal {
+# Apps without a silent uninstaller: run their own uninstaller here, one at a time.
+function Invoke-Interactive($items) {
+    $i = 0; $okNames = @(); $failNames = @()
+    foreach ($it in $items) {
+        $i++
+        Set-Progress "Opening the uninstaller of $($it.Name) ($i of $($items.Count)). Finish it to continue..." ($i - 1) $items.Count
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            $p = Get-ItemProperty -LiteralPath $it.RegPath -ErrorAction Stop
+            $cmd = [Environment]::ExpandEnvironmentVariables([string]$p.UninstallString).Trim()
+            if ($cmd.StartsWith('"')) { $e = $cmd.IndexOf('"', 1); $exe = $cmd.Substring(1, $e - 1); $arg = $cmd.Substring($e + 1).Trim() }
+            else { $m = [regex]::Match($cmd, '^(.+?\.exe)(\s+.*)?$', 'IgnoreCase'); $exe = $m.Groups[1].Value; $arg = $m.Groups[2].Value.Trim() }
+            UiLog "Interactive uninstall: $cmd"
+            $proc = if ($arg) { Start-Process $exe -ArgumentList $arg -PassThru } else { Start-Process $exe -PassThru }
+            while (-not $proc.HasExited) { Start-Sleep -Milliseconds 300; [System.Windows.Forms.Application]::DoEvents() }
+            $gone = $false
+            for ($k = 0; $k -lt 300; $k++) {      # up to 3 minutes for hand-off uninstallers
+                if (-not (Test-Path -LiteralPath $it.RegPath)) { $gone = $true; break }
+                Start-Sleep -Milliseconds 600; [System.Windows.Forms.Application]::DoEvents()
+            }
+            if ($gone) { $okNames += $it.Name } else { $failNames += "$($it.Name) (uninstall was cancelled or did not finish)" }
+        } catch { $failNames += "$($it.Name) ($($_.Exception.Message))"; UiLog "Interactive failed: $($_.Exception.Message)" }
+    }
+    return @{ Ok = $okNames; Failed = $failNames }
+}
+
+function Finish-Removal([string]$ErrorText) {
     $lines = @(Get-Content $script:ResultFile -ErrorAction SilentlyContinue)
-    $ok = @($lines | Where-Object { $_ -match '^OK\t' }).Count
+    UiLog ("Results: " + (($lines | Where-Object { $_ -match '^(OK|FAILED|INTERACTIVE|STOPPED)' }) -join ' | '))
+    $okList = @($lines | Where-Object { $_ -match '^OK\t' } | ForEach-Object { ($_ -split "`t")[1] })
     $failed = @($lines | Where-Object { $_ -match '^FAILED\t' } | ForEach-Object { $p = $_ -split "`t"; "$($p[1]) ($($p[2]))" })
-    if (-not ($lines | Where-Object { $_ -match '^(OK|FAILED)\t' })) {
-        $msg = "The uninstall helper stopped before removing anything.`nClick 'Open log' for details."
-    } else {
-        $msg = "$ok of $($script:Total) app(s) removed."
-        if ($failed.Count) { $msg += "`n`nNot removed:`n - " + ($failed -join "`n - ") + "`n`nYou can try these again, or remove them in Settings > Apps." }
+    $inter  = @($lines | Where-Object { $_ -match '^INTERACTIVE\t' } | ForEach-Object { $p = $_ -split "`t"; [pscustomobject]@{ Name = $p[1]; RegPath = $p[2] } })
+    $stopped = ($lines -match '^STOPPED').Count -gt 0
+
+    if ($inter.Count -and -not $stopped -and -not $ErrorText) {
+        $q = [System.Windows.Forms.MessageBox]::Show("$($inter.Count) app(s) can only be removed with their own uninstall window:`n - " + (($inter | ForEach-Object { $_.Name }) -join "`n - ") + "`n`nOpen them now, one after another?",
+             'Vishwa Rekha', 'YesNo', 'Question')
+        if ($q -eq 'Yes') { $r = Invoke-Interactive $inter; $okList += $r.Ok; $failed += $r.Failed }
+        else { $failed += @($inter | ForEach-Object { "$($_.Name) (skipped)" }) }
+    }
+
+    if ($ErrorText) { $msg = $ErrorText }
+    else {
+        $msg = "$($okList.Count) of $($script:Total) app(s) removed."
+        if ($stopped) { $msg += "`nStopped by you before the rest." }
+        if ($failed.Count) { $msg += "`n`nNot removed:`n - " + ($failed -join "`n - ") }
         if ($lines -match '^REBOOT') { $msg += "`n`nRestart your PC to finish." }
     }
-    Set-Busy $false
-    Set-Progress "Done: $ok removed, $($failed.Count) not removed." 0 0
-    try { Remove-Item (Split-Path $script:ResultFile) -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    Set-Busy $false; $btnStop.Enabled = $false
+    Set-Progress "Done: $($okList.Count) removed, $($failed.Count) not removed." 0 0
     [void][System.Windows.Forms.MessageBox]::Show($msg, 'Vishwa Rekha', 'OK', 'Information')
     Load-List
 }
 
+$btnStop = New-Button 'Stop' 70 {
+    if ($script:Running -and $script:Work) {
+        New-Item -ItemType File (Join-Path $script:Work 'stop') -Force | Out-Null
+        Set-Progress 'Stopping after the current app...' -1
+        UiLog 'Stop requested'
+    }
+}
+$btnStop.Enabled = $false
+
 $form.Add_Shown({ Load-List })
 $form.Add_FormClosing({ param($s, $e)
-    if ($script:Proc -and -not $script:Proc.HasExited) {
-        [void][System.Windows.Forms.MessageBox]::Show('Apps are still being removed. Please wait until it finishes.', 'Vishwa Rekha')
+    if ($script:Running) {
+        [void][System.Windows.Forms.MessageBox]::Show('Apps are still being removed. Click Stop or wait until it finishes.', 'Vishwa Rekha')
         $e.Cancel = $true
     }
 })

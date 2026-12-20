@@ -23,6 +23,12 @@ $StateFile  = Join-Path $DataDir 'state.json'
 $ConfigFile = Join-Path $DataDir 'config.json'
 $LogFile    = Join-Path $DataDir 'worker.log'
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+$ReqDir = Join-Path $DataDir 'requests'
+if (-not (Test-Path $ReqDir)) {
+    New-Item -ItemType Directory $ReqDir -Force | Out-Null
+    & icacls.exe $ReqDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null     # Users may drop request files here
+}
+$StopFile = Join-Path $ReqDir 'stop'
 
 # Only one worker at a time
 $mutex = New-Object System.Threading.Mutex($false, 'Global\VishwaRekhaWorker')
@@ -113,18 +119,67 @@ Write-Log "Worker started (Force=$Force)"
 trap { Write-Log "ERROR line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"; continue }
 
 # Show progress in the tray while slow steps run.
+# The tray's "Stop" button drops a 'stop' file; every step checks for it.
+function Test-Stop { return (Test-Path $StopFile) }
+function Stop-Run {
+    Remove-Item $StopFile -Force -ErrorAction SilentlyContinue
+    Write-Log 'Stopped by the user'
+    $skipped = @($script:CurrentPending | ForEach-Object { [pscustomobject]@{ Name = $_; Result = 'Skipped'; Detail = 'Stopped by you. Click Check now to run it.' } })
+    $prev = Read-Json $StatusFile $null
+    $overall = 'Protected'
+    if ($Checks | Where-Object { $_.Result -eq 'Warn' -and $_.Name -ne 'Vishwa Rekha version' }) { $overall = 'Attention' }
+    if ($Checks | Where-Object { $_.Result -eq 'Bad' }) { $overall = 'At risk' }
+    Write-Json $StatusFile ([pscustomobject]@{
+        Overall = $overall; Step = $null; StepNo = 0; StepCount = 0; Stopped = $true
+        Version = $(if ($prev) { $prev.Version } else { '' }); UpdateAvailable = $State.UpdateAvailable
+        LastRun = (Get-Date).ToString('s'); Checks = @($Checks) + $skipped; DellUpdates = @($State.DellUpdates)
+        LastQuickScan = $State.LastQuickScan; LastFullScan = $State.LastFullScan
+    })
+    $all = @($events) + @($newEvents); Write-Json $EventsFile @($all)
+    Write-Json $StateFile ([pscustomobject]$State)
+    $mutex.ReleaseMutex()
+    exit 0
+}
+
+# Show progress in the tray while steps run ("step 3 of 7: Windows Update").
 function Save-Progress([string]$Step, [string[]]$Pending) {
-    $list = @($Checks) + @($Pending | ForEach-Object { [pscustomobject]@{ Name = $_; Result = 'Pending'; Detail = 'Checking...' } })
+    $script:CurrentPending = @($Pending)
+    if (Test-Stop) { Stop-Run }
+    $list = @($Checks) + @($Pending | ForEach-Object { [pscustomobject]@{ Name = $_; Result = 'Pending'; Detail = 'Waiting...' } })
+    if ($list.Count -gt @($Checks).Count) { $list[@($Checks).Count].Detail = 'Checking now...' }
     $prev = Read-Json $StatusFile $null
     Write-Json $StatusFile ([pscustomobject]@{
         Overall = 'Checking'; Step = $Step
+        StepNo = $allSteps.Count - @($Pending).Count + 1; StepCount = $allSteps.Count
+        Version = $(if ($prev) { $prev.Version } else { '' }); UpdateAvailable = $State.UpdateAvailable
         LastRun = if ($prev) { $prev.LastRun } else { (Get-Date).ToString('s') }
         Checks = $list; DellUpdates = @($State.DellUpdates)
         LastQuickScan = $State.LastQuickScan; LastFullScan = $State.LastFullScan
     })
 }
-$allSteps = 'Antivirus & threat definitions', 'Firewall', 'SmartScreen (unsafe downloads)', 'User Account Control', 'Windows Update', 'Dell drivers'
+$allSteps = 'Antivirus & threat definitions', 'Firewall', 'SmartScreen (unsafe downloads)', 'User Account Control', 'Windows Update', 'Dell drivers', 'Vishwa Rekha version'
+$script:CurrentPending = @($allSteps)
+# A stop left over from an earlier run must not cancel this one
+Remove-Item $StopFile -Force -ErrorAction SilentlyContinue
 Save-Progress 'antivirus and threat definitions' $allSteps
+
+# ---------------------------------------------------------------- 0. Self-repair
+# Re-creates the helper tasks if they are missing (e.g. after an update added new ones).
+function Confirm-Task([string]$Name, [string]$Script, [string]$Extra, [string]$Description) {
+    if (Get-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName $Name -ErrorAction SilentlyContinue) { return }
+    try {
+        $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$AppDir\$Script`" $Extra"
+        $st = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 3) -MultipleInstances Queue
+        $pr = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName $Name -Action $a -Settings $st -Principal $pr -Description $Description -Force | Out-Null
+        $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
+        $svc.GetFolder('\VishwaRekha').GetTask($Name).SetSecurityDescriptor('D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)', 0)
+        Write-Log "Created missing task $Name"
+    } catch { Write-Log "Could not create task ${Name}: $($_.Exception.Message)" }
+}
+Confirm-Task 'CleanupNow' 'Remove-Apps.ps1' '-FromRequests' 'Vishwa Rekha: removes the apps picked in Clean up apps.'
+Confirm-Task 'StopNow' 'Stop-Check.ps1' '' 'Vishwa Rekha: stops a running check.'
 
 # ---------------------------------------------------------------- 1. Defender
 $defenderUsable = $false
@@ -261,7 +316,7 @@ if ($defenderUsable) {
 }
 
 # ---------------------------------------------------------------- 2. Firewall
-Save-Progress 'firewall and browser protection' $allSteps[1..5]
+Save-Progress 'firewall and browser protection' $allSteps[1..6]
 try {
     $off = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { -not $_.Enabled })
     if ($off.Count -gt 0) {
@@ -288,7 +343,7 @@ $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Polici
 if ($lua -eq 1) { Add-Check 'User Account Control' 'OK' 'On' } else { Add-Check 'User Account Control' 'Bad' 'Off. Apps can change your PC without asking' }
 
 # ---------------------------------------------------------------- 5. Windows Update
-Save-Progress 'Windows Update' $allSteps[4..5]
+Save-Progress 'Windows Update' $allSteps[4..6]
 if ($Force -or (Hours-Since $State.LastWUCheck) -ge $Config.WindowsUpdateCheckHours) {
     try {
         # The Windows Update search can hang on some PCs, so it runs in a job with a 5 minute limit.
@@ -296,7 +351,11 @@ if ($Force -or (Hours-Since $State.LastWUCheck) -ge $Config.WindowsUpdateCheckHo
             $r = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0 and Type='Software' and IsHidden=0")
             [pscustomobject]@{ Count = $r.Updates.Count; Security = @($r.Updates | Where-Object { $_.MsrcSeverity }).Count }
         }
-        if (-not (Wait-Job $job -Timeout 300)) { Stop-Job $job; Remove-Job $job -Force; throw 'Windows Update did not answer within 5 minutes' }
+        $until = (Get-Date).AddMinutes(5)
+        while (-not (Wait-Job $job -Timeout 2)) {
+            if (Test-Stop) { Stop-Job $job; Remove-Job $job -Force; Stop-Run }
+            if ((Get-Date) -gt $until) { Stop-Job $job; Remove-Job $job -Force; throw 'Windows Update did not answer within 5 minutes' }
+        }
         $wu = Receive-Job $job -ErrorAction Stop; Remove-Job $job -Force
         if (-not $wu) { throw 'Windows Update search returned nothing' }
         $count = [int]$wu.Count; $security = [int]$wu.Security
@@ -311,7 +370,7 @@ if ($Force -or (Hours-Since $State.LastWUCheck) -ge $Config.WindowsUpdateCheckHo
 if ($State.WUPending -eq 0) { Add-Check 'Windows Update' 'OK' $State.WUStatus } else { Add-Check 'Windows Update' 'Warn' $State.WUStatus }
 
 # ---------------------------------------------------------------- 6. Dell drivers
-Save-Progress 'Dell drivers' $allSteps[5]
+Save-Progress 'Dell drivers' $allSteps[5..6]
 $dcu = @("$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe") |
        Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $dcu) {
@@ -322,8 +381,11 @@ if (-not $dcu) {
     $reportDir = Join-Path $DataDir 'dell'
     Remove-Item $reportDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $reportDir -Force | Out-Null
-    & $dcu /scan -silent "-report=$reportDir" "-outputLog=$DataDir\dell-scan.log" | Out-Null
-    $code = $LASTEXITCODE
+    $dp = Start-Process -FilePath $dcu -ArgumentList '/scan', '-silent', "-report=$reportDir", "-outputLog=$DataDir\dell-scan.log" -WindowStyle Hidden -PassThru
+    while (-not $dp.WaitForExit(2000)) {
+        if (Test-Stop) { try { $dp.Kill() } catch { }; Stop-Run }
+    }
+    $code = $dp.ExitCode
     Write-Log "dcu-cli /scan exit code $code"
     $updates = @()
     $xml = Get-ChildItem $reportDir -Filter *.xml -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -366,14 +428,10 @@ $dellResult = if ($State.DellOk) { 'OK' } else { 'Warn' }
 Add-Check 'Dell drivers' $dellResult $State.DellStatus
 
 # ---------------------------------------------------------------- 7. App updates
+Save-Progress 'updates for Vishwa Rekha' $allSteps[6]
 # Checks GitHub for a newer release. By default it only tells the user (tray
 # notification + overview row) and installs after they click "Install".
 # The tray asks for actions by dropping files in %ProgramData%\VishwaRekha\requests.
-$ReqDir = Join-Path $DataDir 'requests'
-if (-not (Test-Path $ReqDir)) {
-    New-Item -ItemType Directory $ReqDir -Force | Out-Null
-    & icacls.exe $ReqDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null     # Users may drop request files here
-}
 $reqInstall = $InstallUpdate -or (Test-Path (Join-Path $ReqDir 'install-update'))
 $reqCheck   = Test-Path (Join-Path $ReqDir 'check-update')
 Remove-Item (Join-Path $ReqDir 'install-update'), (Join-Path $ReqDir 'check-update') -Force -ErrorAction SilentlyContinue
@@ -474,6 +532,8 @@ function Save-All {
     Write-Json $StatusFile ([pscustomobject]@{
         Overall      = $overall
         Step         = $null
+        StepNo       = 0
+        StepCount    = 0
         Version      = $CurrentVersion
         UpdateAvailable = $State.UpdateAvailable
         LastRun      = (Get-Date).ToString('s')

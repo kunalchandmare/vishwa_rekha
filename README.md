@@ -79,7 +79,8 @@ GitHub release, downloads it, verifies its SHA-256 checksum and installs it; the
 version and tells you. To ship a new version, see [.github/README.md](.github/README.md).
 Set `"AutoUpdate": false` in the config to turn this off.
 
-Uninstall with **Uninstall.cmd**. Defender settings that were switched on are left on.
+Uninstall from **Settings > Apps > Vishwa Rekha**, or with **Uninstall.cmd**. Defender settings that were switched on are left on.
+Installing also removes the first version (PC Guardian) automatically.
 
 ## Settings
 

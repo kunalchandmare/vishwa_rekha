@@ -14,6 +14,9 @@ $DataDir = Join-Path $env:ProgramData 'VishwaRekha'
 
 Write-Host '== Vishwa Rekha setup ==' -ForegroundColor Cyan
 
+# 0. Remove the first version (PC Guardian) if it is installed
+& (Join-Path $Src 'Uninstall.ps1') -Product PCGuardian
+
 # 1. Files
 New-Item -ItemType Directory $AppDir, $DataDir -Force | Out-Null
 foreach ($f in 'Worker.ps1', 'Tray.ps1', 'Launch-Tray.vbs', 'Uninstall.ps1', 'AppCleanup.ps1', 'Remove-Apps.ps1', 'version.txt', 'vishwa-rekha.ico', 'vishwa-rekha-warn.ico', 'vishwa-rekha-risk.ico') {
@@ -61,7 +64,21 @@ Register-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName 'Tray' -Action $trayA
     -Settings $traySettings -Principal $users -Description 'Vishwa Rekha tray icon.' -Force | Out-Null
 Write-Host 'Scheduled tasks created'
 
-# 4. Dell Command | Update (driver updates)
+# 4. Show in Settings > Apps so it can be removed like any other app
+$reg = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VishwaRekha'
+New-Item $reg -Force | Out-Null
+$version = (Get-Content (Join-Path $Src 'version.txt') -Raw).Trim()
+$uninstallCmd = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$AppDir\Uninstall.ps1`""
+@{
+    DisplayName = 'Vishwa Rekha'; DisplayVersion = $version; Publisher = 'Vishwa Rekha'
+    DisplayIcon = "$AppDir\vishwa-rekha.ico"; InstallLocation = $AppDir
+    UninstallString = $uninstallCmd; QuietUninstallString = $uninstallCmd
+    URLInfoAbout = 'https://github.com/kunalchandmare/vishwa_rekha'
+}.GetEnumerator() | ForEach-Object { Set-ItemProperty $reg -Name $_.Key -Value $_.Value }
+Set-ItemProperty $reg -Name NoModify -Value 1 -Type DWord
+Set-ItemProperty $reg -Name NoRepair -Value 1 -Type DWord
+
+# 5. Dell Command | Update (driver updates)
 $isDell = (Get-CimInstance Win32_ComputerSystem).Manufacturer -match 'Dell'
 $dcu = @("$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe") | Where-Object { Test-Path $_ }
 if ($isDell -and -not $dcu) {
@@ -76,7 +93,7 @@ if ($isDell -and -not $dcu) {
     }
 }
 
-# 5. First run
+# 6. First run
 Write-Host 'Running first protection check (updating threat definitions)...'
 Start-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName 'Worker'
 Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$AppDir\Launch-Tray.vbs`""

@@ -1,3 +1,9 @@
 @echo off
-rem Double-click to install Vishwa Rekha (asks for administrator rights).
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -NoExit -File \"%~dp0Install.ps1\"'"
+rem Double-click to install Vishwa Rekha. Asks for administrator rights.
+fltmc >nul 2>&1 || (
+  powershell.exe -NoProfile -Command "Start-Process -FilePath $env:ComSpec -ArgumentList '/c \"\"%~f0\"\"' -Verb RunAs"
+  exit /b
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1"
+echo.
+pause

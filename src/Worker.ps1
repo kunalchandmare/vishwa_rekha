@@ -388,6 +388,7 @@ function Update-App {
         ForEach-Object { Copy-Item $_.FullName $AppDir -Force }
     Get-ChildItem $AppDir | Unblock-File
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VishwaRekha' -Name DisplayVersion -Value $latest -ErrorAction SilentlyContinue
     Add-Event 'Info' "Vishwa Rekha updated to $latest" "Updated from $current. New features are active now."
 }
 

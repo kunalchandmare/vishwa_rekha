@@ -5,16 +5,26 @@
   hardware needs, and uninstalls a bulk selection with a single admin prompt.
   Runs only while the window is open, so it costs nothing in the background.
 #>
+param([string]$SelfTest)      # tests: JSON file { "Select": [names], "Result": path }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$created = $false
-$single = New-Object System.Threading.Mutex($true, 'Local\VishwaRekhaCleanup', [ref]$created)
-if (-not $created) { exit 0 }      # already open
-
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $AppDir 'Common.ps1')
+Hide-Console
+$Title = 'Vishwa Rekha - Clean up apps'
+
+$created = $false
+$single = New-Object System.Threading.Mutex($true, 'Local\VishwaRekhaCleanup', [ref]$created)
+if (-not $created) { [void](Show-ExistingWindow $Title); exit 0 }      # already open: bring it to the front
+
+# Self-test mode answers the dialogs itself (Yes to confirm, No to opening uninstall windows)
+$script:Test = if ($SelfTest) { Read-Json $SelfTest } else { $null }
+function Ask([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information', [string]$TestAnswer = 'OK') {
+    if ($script:Test) { UiLog "SELFTEST dialog -> $TestAnswer : $($Text -replace '\s+', ' ')"; return $TestAnswer }
+    return [string][System.Windows.Forms.MessageBox]::Show($form, $Text, 'Vishwa Rekha', $Buttons, $Icon)
+}
 $UiLog = Join-Path $env:LOCALAPPDATA 'VishwaRekha\cleanup-window.log'
 New-Item -ItemType Directory (Split-Path $UiLog) -Force -ErrorAction SilentlyContinue | Out-Null
 function UiLog($m) { try { Add-Content $UiLog ("{0}  {1}" -f (Get-Date -Format s), $m) } catch { } }
@@ -22,12 +32,12 @@ UiLog 'Window opened'
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')
 [System.Windows.Forms.Application]::add_ThreadException({ param($s, $e)
     UiLog "ERROR: $($e.Exception)"
-    [void][System.Windows.Forms.MessageBox]::Show("Something went wrong:`n$($e.Exception.Message)`n`nDetails: $UiLog", 'Vishwa Rekha')
+    if (-not $script:Test) { [void][System.Windows.Forms.MessageBox]::Show("Something went wrong:`n$($e.Exception.Message)`n`nDetails: $UiLog", 'Vishwa Rekha') }
 })
 
 # ------------------------------------------------------------ window
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Vishwa Rekha - Clean up apps'
+$form.Text = $Title
 $form.Size = New-Object System.Drawing.Size(880, 620)
 $form.MinimumSize = New-Object System.Drawing.Size(720, 420)
 $form.StartPosition = 'CenterScreen'
@@ -99,6 +109,13 @@ $loadTimer.Add_Tick({
     $j.PS.Dispose(); $script:LoadJob = $null
     Fill-List $apps
     Set-Busy $false
+    $script:LoadedCount = $apps.Count
+    if ($script:Test -and -not $script:TestStarted) {
+        $script:TestStarted = $true
+        foreach ($i in $lv.Items) { if ($i.Tag.Name -in @($script:Test.Select)) { $i.Checked = $true } }
+        UiLog "SELFTEST selected $($lv.CheckedItems.Count)"
+        Start-Removal
+    }
     if (-not $apps.Count) { Set-Progress "Could not read installed apps. $err" 0 0 }
 })
 
@@ -187,8 +204,7 @@ function Start-Removal {
     if (-not $sel.Count) { return }
     $names = ($sel | Select-Object -First 15 | ForEach-Object { " - $($_.Name)" }) -join "`n"
     if ($sel.Count -gt 15) { $names += "`n ... and $($sel.Count - 15) more" }
-    $ok = [System.Windows.Forms.MessageBox]::Show("Uninstall these $($sel.Count) app(s)?`n`n$names`n`nA restore point is created first.",
-          'Vishwa Rekha', 'YesNo', 'Question')
+    $ok = Ask "Uninstall these $($sel.Count) app(s)?`n`n$names`n`nA restore point is created first." 'YesNo' 'Question' 'Yes'
     if ($ok -ne 'Yes') { return }
 
     $base = Join-Path $env:ProgramData 'VishwaRekha\requests'
@@ -263,8 +279,7 @@ function Finish-Removal([string]$ErrorText) {
     $stopped = ($lines -match '^STOPPED').Count -gt 0
 
     if ($inter.Count -and -not $stopped -and -not $ErrorText) {
-        $q = [System.Windows.Forms.MessageBox]::Show("$($inter.Count) app(s) can only be removed with their own uninstall window:`n - " + (($inter | ForEach-Object { $_.Name }) -join "`n - ") + "`n`nOpen them now, one after another?",
-             'Vishwa Rekha', 'YesNo', 'Question')
+        $q = Ask ("$($inter.Count) app(s) can only be removed with their own uninstall window:`n - " + (($inter | ForEach-Object { $_.Name }) -join "`n - ") + "`n`nOpen them now, one after another?") 'YesNo' 'Question' 'No'
         if ($q -eq 'Yes') { $r = Invoke-Interactive $inter; $okList += $r.Ok; $failed += $r.Failed }
         else { $failed += @($inter | ForEach-Object { "$($_.Name) (skipped)" }) }
     }
@@ -278,7 +293,8 @@ function Finish-Removal([string]$ErrorText) {
     }
     Set-Busy $false; $btnStop.Enabled = $false
     Set-Progress "Done: $($okList.Count) removed, $($failed.Count) not removed." 0 0
-    [void][System.Windows.Forms.MessageBox]::Show($msg, 'Vishwa Rekha', 'OK', 'Information')
+    [void](Ask $msg)
+    if ($script:Test) { Save-TestResult $lines; $form.Close(); return }
     Load-List
 }
 
@@ -291,10 +307,23 @@ $btnStop = New-Button 'Stop' 70 {
 }
 $btnStop.Enabled = $false
 
-$form.Add_Shown({ Load-List })
+function Save-TestResult($lines) {
+    Write-Json $script:Test.Result ([pscustomobject]@{
+        WindowState = [string]$script:StateAtShow; Visible = $script:VisibleAtShow
+        Loaded = $script:LoadedCount; Results = @($lines)
+    })
+}
+$script:StateAtShow = ''; $script:VisibleAtShow = $false; $script:LoadedCount = 0; $script:TestStarted = $false
+
+$form.Add_Shown({
+    Show-Front $form
+    $script:StateAtShow = $form.WindowState; $script:VisibleAtShow = $form.Visible
+    UiLog "Shown: state=$($form.WindowState) visible=$($form.Visible)"
+    Load-List
+})
 $form.Add_FormClosing({ param($s, $e)
     if ($script:Running) {
-        [void][System.Windows.Forms.MessageBox]::Show('Apps are still being removed. Click Stop or wait until it finishes.', 'Vishwa Rekha')
+        [void](Ask 'Apps are still being removed. Click Stop or wait until it finishes.')
         $e.Cancel = $true
     }
 })

@@ -20,6 +20,7 @@ $ReqDir     = Join-Path $DataDir 'requests'
 New-Item -ItemType Directory (Split-Path $SeenFile) -Force | Out-Null
 
 . (Join-Path $AppDir 'Common.ps1')
+Hide-Console
 
 $script:LastSeen = 0
 if (Test-Path $SeenFile) { [int]::TryParse((Get-Content $SeenFile -Raw).Trim(), [ref]$script:LastSeen) | Out-Null }
@@ -208,7 +209,7 @@ $script:Ov = $null
 
 function Show-Overview {
     if ($script:Ov -and -not $script:Ov.Form.IsDisposed) {
-        $script:Ov.Form.WindowState = 'Normal'; $script:Ov.Form.Activate(); Update-Overview; return
+        Show-Front $script:Ov.Form; Update-Overview; return
     }
     $f = New-Object System.Windows.Forms.Form
     $f.Text = "Vishwa Rekha $script:Version"
@@ -258,7 +259,7 @@ function Show-Overview {
     $script:Ov = [pscustomobject]@{ Form = $f; Head = $head; Sub = $sub; Bar = $pb; Check = $checkBtn; List = $lv; Box = $box; Stamp = ''; Busy = $false }
     Update-Overview
     $timer.Interval = 2000          # refresh quickly only while the window is open
-    $f.Show(); $f.Activate()
+    Show-Front $f
 }
 
 function Test-Busy($status) {
@@ -337,6 +338,7 @@ function Reduce-Memory {
 }
 
 function Open-Cleanup {
+    if (Show-ExistingWindow 'Vishwa Rekha - Clean up apps') { return }
     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\AppCleanup.ps1`"")
 }
 

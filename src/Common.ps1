@@ -30,3 +30,35 @@ function Write-Json([string]$Path, $Object) {
     Set-Content -Path $tmp -Value $json -Encoding UTF8
     Move-Item -Path $tmp -Destination $Path -Force
 }
+
+# ------------------------------------------------------------ windows
+# A PowerShell started hidden passes "hidden/minimized" on to the FIRST window it
+# shows. Hiding the console first uses up that flag, so our forms open normally.
+if (-not ('VR.Win' -as [type])) {
+    Add-Type -Namespace VR -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+'@
+}
+function Hide-Console { try { $h = [VR.Win]::GetConsoleWindow(); if ($h -ne [IntPtr]::Zero) { [void][VR.Win]::ShowWindow($h, 0) } } catch { } }
+
+# Restore (if minimized) and bring a window to the front.
+function Show-Front($Form) {
+    try {
+        $Form.WindowState = 'Normal'
+        if (-not $Form.Visible) { $Form.Show() }
+        [void][VR.Win]::ShowWindow($Form.Handle, 9)
+        $Form.TopMost = $true; $Form.Activate(); $Form.TopMost = $false
+        [void][VR.Win]::SetForegroundWindow($Form.Handle)
+    } catch { }
+}
+
+# Bring an already open window of ours to the front by its title. Returns $true if found.
+function Show-ExistingWindow([string]$Title) {
+    $h = [VR.Win]::FindWindow($null, $Title)
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    [void][VR.Win]::ShowWindow($h, 9); [void][VR.Win]::SetForegroundWindow($h)
+    return $true
+}

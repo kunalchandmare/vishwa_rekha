@@ -113,6 +113,31 @@ Assert (@($lines | Where-Object { $_ -match '^FAILED\tIntel Graphics Driver VR T
 Assert (-not (Test-Path "$uninst\VRLife1") -and -not (Test-Path "$uninst\VRLife2")) 'apps 1 and 2 are really gone'
 Assert ((Test-Path "$uninst\VRLife3") -and (Test-Path "$uninst\VRLife4")) 'apps 3 and 4 are untouched'
 
+Write-Host '== Clean up window end to end (self-test: opens, loads, selects, uninstalls)'
+foreach ($n in 5, 6) {
+    $key = "VRLife$n"; $cmd = Join-Path $fake "$key.cmd"
+    "@echo off`r`nreg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$key`" /f >nul`r`n" | Set-Content $cmd -Encoding ascii
+    New-Item "$uninst\$key" -Force | Out-Null
+    Set-ItemProperty "$uninst\$key" -Name DisplayName -Value "VR Window App $n"
+    Set-ItemProperty "$uninst\$key" -Name UninstallString -Value "`"$cmd`""
+}
+$st = Join-Path $env:TEMP 'vr-selftest.json'; $res = Join-Path $env:TEMP 'vr-selftest-result.json'
+Remove-Item $res -ErrorAction SilentlyContinue
+Write-Json $st ([pscustomobject]@{ Select = @('VR Window App 5', 'VR Window App 6'); Result = $res })
+# Started exactly like the tray does it: hidden PowerShell
+$w = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\AppCleanup.ps1`"", '-SelfTest', "`"$st`"")
+if (-not $w.WaitForExit(600000)) { Stop-Process -Id $w.Id -Force; Write-Host '    window did not finish in 10 minutes' }
+Get-Content (Join-Path $env:LOCALAPPDATA 'VishwaRekha\cleanup-window.log') -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host "    ui: $_" }
+$r = Read-Json $res
+Assert ($null -ne $r) 'self-test wrote its result'
+if ($r) {
+    Assert ($r.WindowState -eq 'Normal') "window opened normal (was '$($r.WindowState)'), not minimized"
+    Assert ([bool]$r.Visible) 'window was visible'
+    Assert ($r.Loaded -gt 5) "window listed $($r.Loaded) apps"
+    Assert (@($r.Results | Where-Object { $_ -match '^OK\tVR Window App [56]\t' }).Count -eq 2) 'both selected apps removed from the window'
+}
+Assert (-not (Test-Path "$uninst\VRLife5") -and -not (Test-Path "$uninst\VRLife6")) 'apps really gone'
+
 Write-Host '== Clean-up Stop'
 $work2 = Join-Path $DataDir ("requests\cleanup-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $work2 -Force | Out-Null

@@ -25,7 +25,7 @@ Vishwa Rekha's job is to make sure Defender is always fully on, fully updated an
 | Exploits | Turns on Attack Surface Reduction rules (credential theft, vulnerable drivers, malicious Office macros, obfuscated scripts, untrusted USB programs) |
 | Clean-up | Removes active threats, quick scan daily, low-priority full scan weekly |
 | Windows | Reports pending Windows security updates and checks that UAC is on |
-| Dell drivers | Uses Dell Command \| Update to check every 12 hours and notifies you when driver, BIOS or firmware updates are available |
+| Dell drivers | On Dell PCs only (skipped on other makes). Uses Dell Command \| Update to check every 12 hours and notifies you when driver, BIOS or firmware updates are available |
 
 ## Lightweight by design
 

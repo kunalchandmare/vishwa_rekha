@@ -373,27 +373,33 @@ if ($State.WUPending -eq 0) { Add-Check 'Windows Update' 'OK' $State.WUStatus } 
 Save-Progress 'Dell drivers' $allSteps[5..6]
 $dcu = @("$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe") |
        Where-Object { Test-Path $_ } | Select-Object -First 1
+$maker = [string](Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).Manufacturer
+if ($maker -and $maker -notmatch 'Dell|Alienware') {
+    # Dell's tool refuses to run on other makes, so there is nothing to check
+    $State.DellStatus = "Not needed: this is not a Dell PC ($maker)"
+    $State.DellOk = $true
+    $State.DellUpdates = @()
+} else
 if (-not $dcu) {
     $State.DellStatus = 'Dell Command | Update not installed'
     $State.DellOk = $false
     $State.DellUpdates = @()
 } elseif ($Force -or (Hours-Since $State.LastDellCheck) -ge $Config.DellCheckEveryHours) {
-    $reportDir = Join-Path $DataDir 'dell'
-    Remove-Item $reportDir -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory $reportDir -Force | Out-Null
+    # Dell refuses ProgramData as a report folder ("reserved folder", exit code 107), so use a
+    # temporary folder on the system drive that only SYSTEM and admins can open.
+    Remove-Item (Join-Path $DataDir 'dell') -Recurse -Force -ErrorAction SilentlyContinue
+    $reportDir = Join-Path "$env:SystemDrive\" ('VishwaRekha-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $reportDir | Out-Null
+    & icacls.exe $reportDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
     $dcuOut = Join-Path $DataDir 'dell-output.txt'
-    # 107 = Dell rejects an option value: log what it says and retry without its own log file
-    foreach ($dcuArgs in @("/scan -silent -report=$reportDir -outputLog=$DataDir\dell-scan.log", "/scan -report=$reportDir")) {
-        $dp = Start-Process -FilePath $dcu -ArgumentList $dcuArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $dcuOut
-        $null = $dp.Handle      # keeps ExitCode readable
-        while (-not $dp.WaitForExit(2000)) {
-            if (Test-Stop) { try { $dp.Kill() } catch { }; Stop-Run }
-        }
-        $code = $dp.ExitCode
-        Write-Log "dcu-cli $dcuArgs -> exit code $code"
-        if ($code -notin 0, 500) { Write-Log ("  Dell says: " + ((@(Get-Content $dcuOut -ErrorAction SilentlyContinue) -join ' ') -replace '\s+', ' ')) }
-        if ($code -ne 107) { break }
+    $dp = Start-Process -FilePath $dcu -ArgumentList "/scan -silent -report=$reportDir" -WindowStyle Hidden -PassThru -RedirectStandardOutput $dcuOut
+    $null = $dp.Handle      # keeps ExitCode readable
+    while (-not $dp.WaitForExit(2000)) {
+        if (Test-Stop) { try { $dp.Kill() } catch { }; Remove-Item $reportDir -Recurse -Force -ErrorAction SilentlyContinue; Stop-Run }
     }
+    $code = $dp.ExitCode
+    Write-Log "dcu-cli /scan exit code $code"
+    if ($code -notin 0, 500) { Write-Log ("  Dell says: " + ((@(Get-Content $dcuOut -ErrorAction SilentlyContinue) -join ' ') -replace '\s+', ' ')) }
     $updates = @()
     $xml = Get-ChildItem $reportDir -Filter *.xml -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($xml) {
@@ -404,6 +410,7 @@ if (-not $dcu) {
             })
         } catch { Write-Log "Dell report parse failed: $($_.Exception.Message)" }
     }
+    Remove-Item $reportDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($code -eq 0 -or $code -eq 500 -or $updates.Count -gt 0) {
         $State.LastDellCheck = (Get-Date).ToString('s')
         $State.DellUpdates = $updates
@@ -421,7 +428,7 @@ if (-not $dcu) {
                 $State.LastDellSignature = $sig
             }
             if ($Config.DellAutoInstall) {
-                & $dcu /applyUpdates -silent -reboot=disable "-outputLog=$DataDir\dell-apply.log" | Out-Null
+                & $dcu /applyUpdates -silent -reboot=disable | Out-Null
                 Add-Event 'Info' 'Dell updates installed' 'Restart your PC when convenient to finish.'
                 $State.LastDellCheck = '2000-01-01T00:00:00'   # rescan next run
             }

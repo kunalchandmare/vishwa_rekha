@@ -379,8 +379,7 @@ if ($maker -and $maker -notmatch 'Dell|Alienware') {
     $State.DellStatus = "Not needed: this is not a Dell PC ($maker)"
     $State.DellOk = $true
     $State.DellUpdates = @()
-} else
-if (-not $dcu) {
+} elseif (-not $dcu) {
     $State.DellStatus = 'Dell Command | Update not installed'
     $State.DellOk = $false
     $State.DellUpdates = @()

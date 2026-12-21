@@ -381,12 +381,19 @@ if (-not $dcu) {
     $reportDir = Join-Path $DataDir 'dell'
     Remove-Item $reportDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $reportDir -Force | Out-Null
-    $dp = Start-Process -FilePath $dcu -ArgumentList '/scan', '-silent', "-report=$reportDir", "-outputLog=$DataDir\dell-scan.log" -WindowStyle Hidden -PassThru
-    while (-not $dp.WaitForExit(2000)) {
-        if (Test-Stop) { try { $dp.Kill() } catch { }; Stop-Run }
+    $dcuOut = Join-Path $DataDir 'dell-output.txt'
+    # 107 = Dell rejects an option value: log what it says and retry without its own log file
+    foreach ($dcuArgs in @("/scan -silent -report=$reportDir -outputLog=$DataDir\dell-scan.log", "/scan -report=$reportDir")) {
+        $dp = Start-Process -FilePath $dcu -ArgumentList $dcuArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $dcuOut
+        $null = $dp.Handle      # keeps ExitCode readable
+        while (-not $dp.WaitForExit(2000)) {
+            if (Test-Stop) { try { $dp.Kill() } catch { }; Stop-Run }
+        }
+        $code = $dp.ExitCode
+        Write-Log "dcu-cli $dcuArgs -> exit code $code"
+        if ($code -notin 0, 500) { Write-Log ("  Dell says: " + ((@(Get-Content $dcuOut -ErrorAction SilentlyContinue) -join ' ') -replace '\s+', ' ')) }
+        if ($code -ne 107) { break }
     }
-    $code = $dp.ExitCode
-    Write-Log "dcu-cli /scan exit code $code"
     $updates = @()
     $xml = Get-ChildItem $reportDir -Filter *.xml -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($xml) {

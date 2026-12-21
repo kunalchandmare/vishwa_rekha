@@ -138,6 +138,29 @@ if ($r) {
 }
 Assert (-not (Test-Path "$uninst\VRLife5") -and -not (Test-Path "$uninst\VRLife6")) 'apps really gone'
 
+Write-Host '== Clean up opens even when an invisible leftover window holds its lock'
+$leftover = Join-Path $env:TEMP 'vr-leftover.ps1'
+@'
+Add-Type -AssemblyName System.Windows.Forms
+$m = New-Object System.Threading.Mutex($true, 'Local\VishwaRekhaCleanup')
+$f = New-Object System.Windows.Forms.Form; $f.Text = 'Vishwa Rekha - Clean up apps'
+$null = $f.Handle      # the window exists but is never shown
+[System.Windows.Forms.Application]::Run()
+'@ | Set-Content $leftover -Encoding ascii
+$lo = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$leftover`"")
+Start-Sleep -Seconds 6
+Assert (-not (Show-ExistingWindow 'Vishwa Rekha - Clean up apps')) 'an invisible window does not count as open'
+$cleanArgs = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\AppCleanup.ps1`"")
+$w1 = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList $cleanArgs
+Start-Sleep -Seconds 20
+Assert (-not $w1.HasExited) 'window stays open next to the leftover'
+Assert (Show-ExistingWindow 'Vishwa Rekha - Clean up apps') 'window is visible'
+$w2 = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList $cleanArgs
+Assert ($w2.WaitForExit(20000)) 'a second click reuses the open window'
+. "$AppDir\Common.ps1"; Stop-UserWindows; Start-Sleep -Seconds 2
+Assert ($w1.HasExited) 'Stop-UserWindows (used by the installer) closes it'
+foreach ($x in $lo, $w1, $w2) { if (-not $x.HasExited) { Stop-Process -Id $x.Id -Force } }
+
 Write-Host '== Clean-up Stop'
 $work2 = Join-Path $DataDir ("requests\cleanup-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $work2 -Force | Out-Null

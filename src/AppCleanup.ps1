@@ -17,7 +17,6 @@ $Title = 'Vishwa Rekha - Clean up apps'
 
 $created = $false
 $single = New-Object System.Threading.Mutex($true, 'Local\VishwaRekhaCleanup', [ref]$created)
-if (-not $created) { [void](Show-ExistingWindow $Title); exit 0 }      # already open: bring it to the front
 
 # Self-test mode answers the dialogs itself (Yes to confirm, No to opening uninstall windows)
 $script:Test = if ($SelfTest) { Read-Json $SelfTest } else { $null }
@@ -28,6 +27,15 @@ function Ask([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Informatio
 $UiLog = Join-Path $env:LOCALAPPDATA 'VishwaRekha\cleanup-window.log'
 New-Item -ItemType Directory (Split-Path $UiLog) -Force -ErrorAction SilentlyContinue | Out-Null
 function UiLog($m) { try { Add-Content $UiLog ("{0}  {1}" -f (Get-Date -Format s), $m) } catch { } }
+if (-not $created) {
+    # Already open (or just opening): bring that window to the front. If nothing visible
+    # turns up, the lock belongs to an invisible leftover, so open a window anyway.
+    for ($i = 0; $i -lt 15; $i++) {
+        if (Show-ExistingWindow $Title) { UiLog 'Already open: brought to the front'; exit 0 }
+        Start-Sleep -Milliseconds 200
+    }
+    UiLog 'Ignoring an invisible leftover window'
+}
 UiLog 'Window opened'
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')
 [System.Windows.Forms.Application]::add_ThreadException({ param($s, $e)

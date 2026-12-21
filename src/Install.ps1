@@ -20,6 +20,10 @@ Write-Host '== Vishwa Rekha setup ==' -ForegroundColor Cyan
 # 0. Remove the first version (PC Guardian) if it is installed
 & (Join-Path $Src 'Uninstall.ps1') -Product PCGuardian
 
+# Close the tray and Clean up windows of the version being replaced, so nothing old keeps running
+. (Join-Path $Src 'Common.ps1')
+Stop-UserWindows
+
 # 1. Files
 New-Item -ItemType Directory $AppDir, $DataDir -Force | Out-Null
 $sameDir = (Resolve-Path $Src).Path.TrimEnd('\') -ieq $AppDir.TrimEnd('\')
@@ -83,6 +87,9 @@ $traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopI
 Register-ScheduledTask -TaskPath '\VishwaRekha\' -TaskName 'Tray' -Action $trayAction -Trigger $logon `
     -Settings $traySettings -Principal $users -Description 'Vishwa Rekha tray icon.' -Force | Out-Null
 Write-Host 'Scheduled tasks created'
+
+# The setup .exe has its own Settings > Apps entry: drop the one from the older script installer
+if ($FromSetup) { Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VishwaRekha' -Recurse -Force -ErrorAction SilentlyContinue }
 
 # 4. Show in Settings > Apps so it can be removed like any other app (the setup .exe does its own)
 if (-not $FromSetup) {

@@ -38,7 +38,9 @@ if (-not ('VR.Win' -as [type])) {
     Add-Type -Namespace VR -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
 '@
 }
@@ -55,10 +57,29 @@ function Show-Front($Form) {
     } catch { }
 }
 
-# Bring an already open window of ours to the front by its title. Returns $true if found.
+# Bring an already open window of ours to the front by its title.
+# Returns $true only if the user can really see it afterwards. Invisible leftovers
+# (older versions could start hidden and never close) are skipped.
+# [NullString]::Value: PowerShell passes a plain $null as "", which matches no window.
 function Show-ExistingWindow([string]$Title) {
-    $h = [VR.Win]::FindWindow($null, $Title)
-    if ($h -eq [IntPtr]::Zero) { return $false }
-    [void][VR.Win]::ShowWindow($h, 9); [void][VR.Win]::SetForegroundWindow($h)
-    return $true
+    $h = [IntPtr]::Zero
+    while ($true) {
+        $h = [VR.Win]::FindWindowEx([IntPtr]::Zero, $h, [NullString]::Value, $Title)
+        if ($h -eq [IntPtr]::Zero) { return $false }
+        if (-not [VR.Win]::IsWindowVisible($h)) { continue }
+        if ([VR.Win]::IsIconic($h)) {
+            [void][VR.Win]::ShowWindow($h, 9)
+            if ([VR.Win]::IsIconic($h)) { continue }      # runs as admin and we don't: Windows blocks us
+        }
+        [void][VR.Win]::SetForegroundWindow($h)
+        return $true
+    }
+}
+
+# Closes tray and Clean up windows left running by any version (needs admin rights).
+function Stop-UserWindows([string]$Product = 'VishwaRekha') {
+    $pattern = [regex]::Escape("\$Product\") + '(AppCleanup|Tray)\.ps1'
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match $pattern -and $_.ProcessId -ne $PID } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }

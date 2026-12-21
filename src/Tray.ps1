@@ -372,7 +372,9 @@ function Update-Tray {
         # The worker installed a new version: restart the tray with the new code.
         $timer.Stop(); $tray.Visible = $false; $tray.Dispose()
         $mutex.ReleaseMutex(); $mutex.Dispose()
-        Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$AppDir\Launch-Tray.vbs`""
+        # Through the task, so a tray that was running as admin comes back as a normal user.
+        $null = & schtasks.exe /Run /TN '\VishwaRekha\Tray' 2>&1
+        if ($LASTEXITCODE -ne 0) { Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$AppDir\Launch-Tray.vbs`"" }
         [System.Windows.Forms.Application]::Exit()
         return
     }

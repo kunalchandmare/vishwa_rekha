@@ -161,6 +161,17 @@ Assert ($w2.WaitForExit(20000)) 'a second click reuses the open window'
 Assert ($w1.HasExited) 'Stop-UserWindows (used by the installer) closes it'
 foreach ($x in $lo, $w1, $w2) { if (-not $x.HasExited) { Stop-Process -Id $x.Id -Force } }
 
+Write-Host '== Loading window shows at once and closes when Clean up apps is open'
+Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing
+$sw = [Diagnostics.Stopwatch]::StartNew()
+Open-WithLoading 'Vishwa Rekha - Clean up apps' "$AppDir\AppCleanup.ps1" 'Opening Clean up apps...'
+Assert ($script:Loading -and $script:Loading.Form.Visible) "loading window visible after $($sw.ElapsedMilliseconds) ms"
+$lp = $script:Loading.Process
+while ($script:Loading -and $sw.Elapsed.TotalSeconds -lt 60) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+Assert (-not $script:Loading) "loading window closed after $($sw.ElapsedMilliseconds) ms"
+Assert (Show-ExistingWindow 'Vishwa Rekha - Clean up apps') 'Clean up apps is open'
+if ($lp -and -not $lp.HasExited) { Stop-Process -Id $lp.Id -Force }
+
 Write-Host '== Clean-up Stop'
 $work2 = Join-Path $DataDir ("requests\cleanup-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $work2 -Force | Out-Null

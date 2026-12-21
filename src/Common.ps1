@@ -76,6 +76,40 @@ function Show-ExistingWindow([string]$Title) {
     }
 }
 
+# Starts one of our windows and shows a small "loading" window at once, until the
+# real one is visible. Needs WinForms and a running message loop (the tray has both).
+$script:Loading = $null
+function Open-WithLoading([string]$Title, [string]$ScriptPath, [string]$Text, [int]$TimeoutSeconds = 30) {
+    if ($script:Loading) { $script:Loading.Form.Activate(); return }      # still opening: don't start it twice
+    if (Show-ExistingWindow $Title) { return }
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Vishwa Rekha'; $f.ClientSize = New-Object System.Drawing.Size(320, 84)
+    $f.FormBorderStyle = 'FixedDialog'; $f.ControlBox = $false; $f.StartPosition = 'CenterScreen'
+    $f.TopMost = $true; $f.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $l = New-Object System.Windows.Forms.Label
+    $l.Location = '16,14'; $l.Size = '288,22'; $l.Text = $Text
+    $b = New-Object System.Windows.Forms.ProgressBar
+    $b.Location = '16,46'; $b.Size = '288,14'; $b.Style = 'Marquee'; $b.MarqueeAnimationSpeed = 25
+    $f.Controls.AddRange(@($l, $b))
+    $t = New-Object System.Windows.Forms.Timer
+    $t.Interval = 200
+    $script:Loading = [pscustomobject]@{ Form = $f; Timer = $t; Title = $Title; Until = (Get-Date).AddSeconds($TimeoutSeconds); Process = $null }
+    $t.Add_Tick({
+        $o = $script:Loading
+        if (-not $o) { return }
+        $shown = Show-ExistingWindow $o.Title
+        $ended = $o.Process -and $o.Process.HasExited
+        if (-not $shown -and -not $ended -and (Get-Date) -lt $o.Until) { return }
+        $o.Timer.Stop(); $o.Timer.Dispose(); $o.Form.Dispose(); $script:Loading = $null
+        if (-not $shown) { [void][System.Windows.Forms.MessageBox]::Show('The window did not open. Please try again.', 'Vishwa Rekha', 'OK', 'Warning') }
+    })
+    $f.Show(); $f.Refresh()
+    try {
+        $script:Loading.Process = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$ScriptPath`"")
+    } catch { $script:Loading.Until = Get-Date }
+    $t.Start()
+}
+
 # Closes tray and Clean up windows left running by any version (needs admin rights).
 function Stop-UserWindows([string]$Product = 'VishwaRekha') {
     $pattern = [regex]::Escape("\$Product\") + '(AppCleanup|Tray)\.ps1'

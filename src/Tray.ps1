@@ -338,8 +338,7 @@ function Reduce-Memory {
 }
 
 function Open-Cleanup {
-    if (Show-ExistingWindow 'Vishwa Rekha - Clean up apps') { return }
-    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$AppDir\AppCleanup.ps1`"")
+    Open-WithLoading 'Vishwa Rekha - Clean up apps' (Join-Path $AppDir 'AppCleanup.ps1') 'Opening Clean up apps...'
 }
 
 function Open-Dell {

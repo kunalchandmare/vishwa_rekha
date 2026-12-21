@@ -40,4 +40,7 @@ Assert (@($lines | Where-Object { $_ -match '^FAILED\tVR Test App 3\t' }).Count 
 Assert (-not (Test-Path "$uninst\VRTestApp1")) 'app 1 is really gone'
 Assert (-not (Test-Path "$uninst\VRTestApp2")) 'app 2 is really gone'
 Remove-Item "$uninst\VRTestApp3" -Force -ErrorAction SilentlyContinue
+
+& "$PSScriptRoot\Stuck.Tests.ps1"
+if ($LASTEXITCODE) { $script:Failures++ }
 Complete-Tests

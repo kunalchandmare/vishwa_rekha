@@ -185,6 +185,9 @@ $script:Total = 0
 $script:Started = $null
 $script:Proc = $null          # only used by the elevated fallback
 $script:Running = $false
+$script:Stopping = $false
+$script:Interactive = $false      # an app's own uninstall window is open
+$script:StopInteractive = $false
 $watch = New-Object System.Windows.Forms.Timer
 $watch.Interval = 600
 $watch.Add_Tick({
@@ -192,11 +195,11 @@ $watch.Add_Tick({
     if ($script:ResultFile -and (Test-Path $script:ResultFile)) { $lines = @(Get-Content $script:ResultFile -ErrorAction SilentlyContinue) }
     $done = @($lines | Where-Object { $_ -match '^(OK|FAILED|INTERACTIVE)\t' }).Count
     $cur  = $lines | Where-Object { $_ -match '^(START|STEP)\t' } | Select-Object -Last 1
-    if ($cur) {
+    if ($cur -and -not $script:Stopping) {
         $parts = $cur -split "`t"
         $txt = if ($parts[0] -eq 'STEP') { $parts[1] } else { "Removing $([Math]::Min($done + 1, $script:Total)) of $($script:Total): $($parts[1])..." }
         Set-Progress $txt $done $script:Total
-    } elseif (((Get-Date) - $script:Started).TotalSeconds -gt 45) {
+    } elseif (-not $cur -and ((Get-Date) - $script:Started).TotalSeconds -gt 45) {
         $watch.Stop(); $script:Running = $false
         UiLog 'Helper did not start within 45 s'
         Finish-Removal "The clean-up helper did not start. Reinstall Vishwa Rekha (run the setup again), then try again."
@@ -223,7 +226,7 @@ function Start-Removal {
     $script:ResultFile = Join-Path $script:Work 'results.txt'
     New-Item -ItemType File $script:ResultFile -Force | Out-Null
     Write-Json (Join-Path $script:Work 'queue.json') @($sel)
-    $script:Total = $sel.Count
+    $script:Total = $sel.Count; $script:Stopping = $false
     $script:Started = Get-Date
     UiLog "Queued $($sel.Count) app(s) in $($script:Work)"
 
@@ -255,9 +258,11 @@ function Start-Removal {
 # Apps without a silent uninstaller: run their own uninstaller here, one at a time.
 function Invoke-Interactive($items) {
     $i = 0; $okNames = @(); $failNames = @()
+    $script:StopInteractive = $false; $script:Interactive = $true; $btnStop.Enabled = $true
     foreach ($it in $items) {
+        if ($script:StopInteractive) { $failNames += "$($it.Name) (skipped)"; continue }
         $i++
-        Set-Progress "Opening the uninstaller of $($it.Name) ($i of $($items.Count)). Finish it to continue..." ($i - 1) $items.Count
+        Set-Progress "Opening the uninstaller of $($it.Name) ($i of $($items.Count)). Finish it, or click Stop to end the clean-up." ($i - 1) $items.Count
         [System.Windows.Forms.Application]::DoEvents()
         try {
             $p = Get-ItemProperty -LiteralPath $it.RegPath -ErrorAction Stop
@@ -266,15 +271,24 @@ function Invoke-Interactive($items) {
             else { $m = [regex]::Match($cmd, '^(.+?\.exe)(\s+.*)?$', 'IgnoreCase'); $exe = $m.Groups[1].Value; $arg = $m.Groups[2].Value.Trim() }
             UiLog "Interactive uninstall: $cmd"
             $proc = if ($arg) { Start-Process $exe -ArgumentList $arg -PassThru } else { Start-Process $exe -PassThru }
-            while (-not $proc.HasExited) { Start-Sleep -Milliseconds 300; [System.Windows.Forms.Application]::DoEvents() }
-            $gone = $false
-            for ($k = 0; $k -lt 300; $k++) {      # up to 3 minutes for hand-off uninstallers
+            # Done as soon as the app is gone, even if its uninstaller still shows a last page.
+            # After it closes, wait up to 3 minutes: many hand off to a copy of themselves.
+            $gone = $false; $closedAt = $null
+            while (-not $script:StopInteractive) {
                 if (-not (Test-Path -LiteralPath $it.RegPath)) { $gone = $true; break }
-                Start-Sleep -Milliseconds 600; [System.Windows.Forms.Application]::DoEvents()
+                if (-not $closedAt -and $proc.HasExited) { $closedAt = Get-Date }
+                if ($closedAt) {
+                    $left = 180 - [int]((Get-Date) - $closedAt).TotalSeconds
+                    if ($left -le 0) { break }
+                    Set-Progress "Checking that $($it.Name) is gone (up to $left s). Finish its window if it is still open, or click Stop." ($i - 1) $items.Count
+                }
+                Start-Sleep -Milliseconds 200; [System.Windows.Forms.Application]::DoEvents()
             }
-            if ($gone) { $okNames += $it.Name } else { $failNames += "$($it.Name) (uninstall was cancelled or did not finish)" }
+            UiLog "Interactive result: gone=$gone closed=$([bool]$closedAt) stopped=$($script:StopInteractive)"
+            if ($gone) { $okNames += $it.Name } else { $failNames += "$($it.Name) (still installed: its uninstaller was cancelled, is still open, or needs a restart)" }
         } catch { $failNames += "$($it.Name) ($($_.Exception.Message))"; UiLog "Interactive failed: $($_.Exception.Message)" }
     }
+    $script:Interactive = $false; $btnStop.Enabled = $false
     return @{ Ok = $okNames; Failed = $failNames }
 }
 
@@ -284,13 +298,14 @@ function Finish-Removal([string]$ErrorText) {
     $okList = @($lines | Where-Object { $_ -match '^OK\t' } | ForEach-Object { ($_ -split "`t")[1] })
     $failed = @($lines | Where-Object { $_ -match '^FAILED\t' } | ForEach-Object { $p = $_ -split "`t"; "$($p[1]) ($($p[2]))" })
     $inter  = @($lines | Where-Object { $_ -match '^INTERACTIVE\t' } | ForEach-Object { $p = $_ -split "`t"; [pscustomobject]@{ Name = $p[1]; RegPath = $p[2] } })
-    $stopped = ($lines -match '^STOPPED').Count -gt 0
+    $stopped = $script:Stopping -or ($lines -match '^STOPPED').Count -gt 0
 
     if ($inter.Count -and -not $stopped -and -not $ErrorText) {
         $q = Ask ("$($inter.Count) app(s) can only be removed with their own uninstall window:`n - " + (($inter | ForEach-Object { $_.Name }) -join "`n - ") + "`n`nOpen them now, one after another?") 'YesNo' 'Question' 'No'
         if ($q -eq 'Yes') { $r = Invoke-Interactive $inter; $okList += $r.Ok; $failed += $r.Failed }
         else { $failed += @($inter | ForEach-Object { "$($_.Name) (skipped)" }) }
     }
+    elseif ($inter.Count) { $failed += @($inter | ForEach-Object { "$($_.Name) (needs its own uninstall window)" }) }
 
     if ($ErrorText) { $msg = $ErrorText }
     else {
@@ -307,9 +322,10 @@ function Finish-Removal([string]$ErrorText) {
 }
 
 $btnStop = New-Button 'Stop' 70 {
+    if ($script:Interactive) { $script:StopInteractive = $true; UiLog 'Stop requested (own uninstaller)'; return }
     if ($script:Running -and $script:Work) {
         New-Item -ItemType File (Join-Path $script:Work 'stop') -Force | Out-Null
-        Set-Progress 'Stopping after the current app...' -1
+        Set-Progress 'Stopping...' -1; $script:Stopping = $true; $btnStop.Enabled = $false
         UiLog 'Stop requested'
     }
 }
@@ -330,7 +346,7 @@ $form.Add_Shown({
     Load-List
 })
 $form.Add_FormClosing({ param($s, $e)
-    if ($script:Running) {
+    if ($script:Running -or $script:Interactive) {
         [void](Ask 'Apps are still being removed. Click Stop or wait until it finishes.')
         $e.Cancel = $true
     }

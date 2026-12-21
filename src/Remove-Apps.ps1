@@ -16,9 +16,11 @@
     STEP <tab> text | START <tab> name | OK|FAILED <tab> name <tab> detail
     INTERACTIVE <tab> name <tab> regpath   (has no silent uninstall: the window runs it for the user)
     REBOOT <tab> name | DONE
-  Writing a 'stop' file into the request folder stops after the current app.
+  Writing a 'stop' file into the request folder stops before the next app. An uninstaller
+  that is waiting for an answer nobody can see is ended (at once on stop, else after
+  -IdleSeconds without any activity) and handed back as INTERACTIVE.
 #>
-param([string]$Queue, [string]$Results, [switch]$FromRequests, [switch]$NoRestorePoint)
+param([string]$Queue, [string]$Results, [switch]$FromRequests, [switch]$NoRestorePoint, [int]$IdleSeconds = 60)
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $here 'Common.ps1')
@@ -41,6 +43,46 @@ function Split-Command([string]$Cmd) {
     return @($Cmd, '')
 }
 
+# Only real NSIS uninstallers know /S. Others with the same file name (McAfee WebAdvisor)
+# ignore it and wait for an answer in a window nobody can see.
+function Test-Nsis([string]$Exe) {
+    try {
+        $fs = [IO.File]::Open($Exe, 'Open', 'Read', 'ReadWrite')
+        try { $buf = New-Object byte[] ([Math]::Min(4MB, $fs.Length)); $n = $fs.Read($buf, 0, $buf.Length) } finally { $fs.Close() }
+        return [Text.Encoding]::ASCII.GetString($buf, 0, $n).Contains('Nullsoft')
+    } catch { return $false }
+}
+
+# What a process and its children have done so far, as text. The same text twice = no activity.
+function Get-TreeActivity([int]$Id) {
+    $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, KernelModeTime, UserModeTime, ReadTransferCount, WriteTransferCount)
+    $ids = New-Object System.Collections.ArrayList; [void]$ids.Add($Id)
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        foreach ($c in $all) { if ($c.ParentProcessId -eq $ids[$i] -and -not $ids.Contains([int]$c.ProcessId)) { [void]$ids.Add([int]$c.ProcessId) } }
+    }
+    $tree = @($all | Where-Object { $ids.Contains([int]$_.ProcessId) })
+    # msiexec hands the work to a service and looks idle itself: never treat it as stuck
+    $msi = [bool]($tree | Where-Object { $_.Name -eq 'msiexec.exe' })
+    $sum = ($tree | Sort-Object ProcessId | ForEach-Object { "$($_.ProcessId):$($_.KernelModeTime + $_.UserModeTime):$($_.ReadTransferCount):$($_.WriteTransferCount)" }) -join ';'
+    return [pscustomobject]@{ Ids = $ids; Stamp = $sum; Msi = $msi }
+}
+
+# Waits for an uninstaller. Returns 'Exited', 'Waiting' (it sat idle and was ended) or 'Timeout'.
+function Wait-Uninstaller($Process, [string]$StopFile) {
+    $limit = (Get-Date).AddMinutes(20); $last = ''; $since = Get-Date
+    while (-not $Process.WaitForExit(2000)) {
+        $a = Get-TreeActivity $Process.Id
+        if ($a.Msi -or $a.Stamp -ne $last) { $last = $a.Stamp; $since = Get-Date }
+        $allowed = if (Test-Path $StopFile) { [Math]::Min(6, $IdleSeconds) } else { $IdleSeconds }
+        $state = if (((Get-Date) - $since).TotalSeconds -ge $allowed) { 'Waiting' } elseif ((Get-Date) -gt $limit) { 'Timeout' } else { $null }
+        if ($state) {
+            foreach ($id in $a.Ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            return $state
+        }
+    }
+    return 'Exited'
+}
+
 # Builds the silent uninstall command for a registry entry, or $null if the app has none.
 function Get-SilentCommand($props, [string]$keyName) {
     $guid = [regex]::Match("$keyName $($props.UninstallString)", '\{[0-9A-Fa-f-]{36}\}').Value
@@ -52,7 +94,7 @@ function Get-SilentCommand($props, [string]$keyName) {
     $exe, $argList = Split-Command $props.UninstallString
     $leaf = [IO.Path]::GetFileName($exe)
     if ($leaf -match '^unins\d+\.exe$') { return @($exe, "$argList /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim()) }       # Inno Setup
-    if ($leaf -match '^(uninst|uninstall|un_a)[\w-]*\.exe$') {                                                               # NSIS
+    if ($leaf -match '^(uninst|uninstall|un_a)[\w-]*\.exe$' -and (Test-Nsis $exe)) {                                         # NSIS
         if ($argList -notmatch '(^|\s)/S(\s|$)') { $argList = "$argList /S".Trim() }
         return @($exe, $argList)
     }
@@ -81,26 +123,37 @@ function Remove-One($app, [string]$Results) {
             else { Remove-AppxPackage -Package $app.Package -ErrorAction Stop }
         } else {
             $path = [string]$app.RegPath
-            if (-not $path -or -not (Test-Path -LiteralPath $path)) { Out-R 'OK'; return }   # already gone
+            # Per-user app: run as the user. Checked first, because SYSTEM has its own HKCU,
+            # where the app is never found and would wrongly count as already gone.
             $isMachine = $path -match 'HKEY_LOCAL_MACHINE|^HKLM:'
-            if ($IsSystem -and -not $isMachine) { Out-R 'INTERACTIVE' $path; return }      # per-user app: run as the user
+            if ($IsSystem -and $path -and -not $isMachine) { Out-R 'INTERACTIVE' $path; return }
+            if (-not $path -or -not (Test-Path -LiteralPath $path)) { Out-R 'OK'; return }   # already gone
             $props = Get-ItemProperty -LiteralPath $path
             $cmd = Get-SilentCommand $props (Split-Path $path -Leaf)
             if (-not $cmd) {
-                if ($IsSystem) { Out-R 'INTERACTIVE' $path; return }     # needs its own window in the user's session
-                $cmd = Split-Command $props.UninstallString               # elevated fallback runs it visibly
+                if (-not $IsSystem) {
+                    $exe = (Split-Command $props.UninstallString)[0]
+                    if (-not (Test-Path -LiteralPath $exe) -and -not (Get-Command $exe -ErrorAction SilentlyContinue)) { throw "Uninstaller not found: $exe" }
+                }
+                Out-R 'INTERACTIVE' $path; return                         # needs its own window: the Clean up window runs it
             }
             $exe, $argList = $cmd
             if (-not (Test-Path -LiteralPath $exe) -and -not (Get-Command $exe -ErrorAction SilentlyContinue)) { throw "Uninstaller not found: $exe" }
             Log "  run: `"$exe`" $argList"
             $p = if ($argList) { Start-Process -FilePath $exe -ArgumentList $argList -PassThru -WindowStyle Hidden } else { Start-Process -FilePath $exe -PassThru -WindowStyle Hidden }
-            if (-not $p.WaitForExit(20 * 60 * 1000)) { try { $p.Kill() } catch { }; throw 'Timed out after 20 minutes' }
+            $null = $p.Handle      # keeps ExitCode readable
+            $state = Wait-Uninstaller $p (Join-Path (Split-Path $Results) 'stop')
+            if ($state -eq 'Timeout') { throw 'Timed out after 20 minutes' }
+            if ($state -eq 'Waiting' -and (Test-StillInstalled $app)) {
+                Log '  no activity: it is waiting for an answer in a window nobody can see, handing it to the user'
+                Out-R 'INTERACTIVE' $path; return
+            }
             $code = $p.ExitCode
             Log "  exit code $code"
         }
         # Many uninstallers hand off to a copy of themselves and exit at once: wait up to 3 minutes.
         $gone = $false
-        for ($i = 0; $i -lt 90; $i++) { if (-not (Test-StillInstalled $app)) { $gone = $true; break }; Start-Sleep -Seconds 2 }
+        for ($i = 0; $i -lt 90; $i++) { if (-not (Test-StillInstalled $app)) { $gone = $true; break }; if (Test-Path (Join-Path (Split-Path $Results) 'stop')) { break }; Start-Sleep -Seconds 2 }
         if ($gone -or $code -eq 1605) { Out-R 'OK'; if ($code -in 1641, 3010) { Out-R 'REBOOT' } }
         else { Out-R 'FAILED' "still installed after uninstall (exit code $code)" }
     } catch {
